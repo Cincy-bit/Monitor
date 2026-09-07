@@ -12,6 +12,8 @@ A personal dashboard for tracking markets, news, your portfolio, weather, and Bi
 - Bitcoin miner monitoring for devices on your local network
 - Weather by ZIP code or coordinates, including a live NOAA radar with basemap
 - Built-in Nostr client with adjustable panes
+- Nostr geohash location chat — join a public chat room for your area (block, neighborhood, city, province, or region), compatible with the [bitchat](https://github.com/permissionlesstech/bitchat) app; bookmark channels, set a nickname, or search by place name
+- Private Nostr direct messages (NIP-17), with separate Contacts and Requests inboxes
 - Nostr Wallet Connect to zap posts, pay invoices or any lightning address
 
 ## Requirements
@@ -76,6 +78,8 @@ Then run `chmod +x start.command` once in Terminal. After that, double-clicking 
 - Your watchlist, portfolio, ticker settings, and weather location are stored in your browser's local storage — on your machine only, never uploaded anywhere.
 - If you use the miner-tracking feature, discovered miner IPs are saved to a local `miners.json` file created next to `proxy.py` the first time you add a miner. This file is machine-specific and isn't included in the repo — see `miners.example.json` for the expected format. Avoid committing your real `miners.json` if you fork or contribute to this repo.
 - The Nostr client supports three login methods: a browser extension signer (NIP-07) or remote signer (NIP-46), where your private key never touches this page at all, or pasting a private key (nsec) directly. If you use nsec, the key is encrypted at rest with a device-bound key (not plain text) by default, with an optional passphrase lock for stronger protection in Settings → Nostr.
+- Geohash chat uses a separate, pseudonymous keypair derived per geohash — not your main Nostr identity — so messages in one location channel can't be linked to another or back to your regular posts. Messages use an ephemeral Nostr event kind that relays aren't required to store; this app keeps its own local, time-windowed cache (72h) on your device so recent history survives a reload, but there's no cross-device or relay-side history.
+- Direct messages use NIP-17 gift-wrapped encryption (remote signer accounts aren't currently supported for DMs). Message content and metadata about who's talking to whom are encrypted before leaving your device; conversation history is cached locally in your browser for fast reloads.
 - When Nostr‑Wallet‑Connect is enabled, the dashboard sends only signed NWC JSON payloads to the relay you configure. Those payloads are part of the Nostr protocol and contain no personally identifying information beyond the public key you provide. The relay cannot read or alter the payload without breaking the cryptographic signature, and you are free to run your own relay to eliminate any third‑party involvement.
 
 ## Optional: weather radar basemap

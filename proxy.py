@@ -17,6 +17,7 @@ import threading
 import io
 import time as _time
 import tempfile
+import traceback
 from socketserver import ThreadingMixIn
 import urllib.parse
 from urllib.parse import urlparse, parse_qs, urljoin
@@ -75,6 +76,41 @@ _RADAR_META_CACHE = {}
 # for a fixed lat/lon is effectively permanent, so a long TTL is safe.
 _NWS_POINTS_CACHE = {}
 _NWS_POINTS_TTL = 7 * 24 * 3600
+
+# Asset-news cache: sym -> (fetched_at_monotonic, items list)
+# Short TTL just to smooth over repeat modal-opens for the same symbol and
+# to keep serving the last good result for a few minutes if Yahoo hiccups.
+_asset_news_cache = {}
+_asset_news_cache_lock = threading.Lock()
+_ASSET_NEWS_TTL = 300  # 5 minutes
+
+# Per-source timeouts for handle_asset_news' Yahoo-then-Google-News fallback
+# chain. In the wild, a real "Yahoo just hangs" failure (as opposed to a fast
+# rejection) combined with then ALSO hanging the full Google News timeout
+# pushed the previous 4+3=7s worst case uncomfortably close to -- and,
+# per a live report, sometimes past -- the frontend's fetch-abort budget once
+# real-world DNS/TLS handshake overhead for two separate hosts is added on
+# top of the nominal timeout numbers. Tightened here AND (see loadAssetNews/
+# loadSrchNews in monitor.html) the frontend's own abort budget for this
+# specific, non-blocking call was raised well past worst case, so the two
+# no longer sit close enough to race each other at all.
+_ASSET_NEWS_YAHOO_TIMEOUT = 3.5
+_ASSET_NEWS_GOOGLE_TIMEOUT = 3
+
+# Fallback display names for symbols that aren't real companies (indices,
+# futures, bonds, crypto pairs) so the Google News fallback query is
+# something a search engine can actually match, when the frontend didn't
+# already pass a better one via ?name=. Yahoo's RSS feed is keyed by ticker
+# either way, so this only affects the Google News query string.
+_ASSET_NEWS_FRIENDLY_NAMES = {
+    '^GSPC': 'S&P 500', '^DJI': 'Dow Jones', '^IXIC': 'Nasdaq',
+    '^RUT': 'Russell 2000', '^VIX': 'VIX volatility index',
+    '^TNX': '10-Year Treasury yield', '^TYX': '30-Year Treasury bond',
+    '^FVX': '5-Year Treasury yield', '^IRX': '13-week Treasury bill',
+    'GC=F': 'gold', 'SI=F': 'silver', 'CL=F': 'crude oil', 'NG=F': 'natural gas',
+    'ES=F': 'S&P 500 futures', 'NQ=F': 'Nasdaq futures', 'YM=F': 'Dow futures',
+    'BTC-USD': 'Bitcoin', 'ETH-USD': 'Ethereum',
+}
 
 # Article date cache: url -> first-seen ISO pubDate
 # Prevents re-stamped podcast/feature articles from always appearing as "just now"
@@ -534,6 +570,77 @@ def _hrrr_cache_set(key, value):
                 del _HRRR_CACHE[k]
 
 
+# ── Bitchat's real geo-relay directory (v2.9.80) ────────────────────────────
+#
+# Added after confirming, by reading bitchat's own open-source client
+# (permissionlesstech/bitchat, GeoRelayDirectory.swift), that it does NOT use
+# a small fixed relay list for geohash location channels at all — it
+# downloads a dataset of ~440 relay hosts with approximate GPS locations from
+# this exact same URL below, and for any geohash picks the 5 relays
+# geographically closest to that geohash's decoded center (haversine
+# distance, ties broken by hostname so every device agrees on the same 5 —
+# see GeoRelayDirectory.swift's own closestRelays(toGeohash:count:)). This is
+# the real, confirmed reason a browser dashboard using a small fixed relay
+# set and a real bitchat client in "the same" geohash room can end up on
+# completely disjoint relays and never see each other's messages: this
+# endpoint lets monitor.html replicate bitchat's own algorithm exactly,
+# against bitchat's own canonical data, instead of guessing at a fixed list.
+_GEORELAYS_SOURCE_URL = "https://raw.githubusercontent.com/permissionlesstech/bitchat/refs/heads/main/relays/online_relays_gps.csv"
+_GEORELAYS_CACHE = {"entries": None, "ts": 0.0}
+_GEORELAYS_CACHE_LOCK = threading.Lock()
+_GEORELAYS_CACHE_TTL = 6 * 3600  # this dataset changes rarely (bitchat's own client only re-fetches every several hours) — avoids every browser tab/user re-hitting GitHub on every geohash-channel connect
+
+
+def _parse_georelays_csv(csv_text):
+    """Parses the fixed 3-column 'host,lat,lon' format bitchat's own client
+    expects (see GeoRelayDirectory.swift's validatedEntries). A malformed row
+    is simply skipped rather than rejecting the whole dataset — unlike
+    bitchat's own strict all-or-nothing client-side validator, this is a
+    read-only mirror with no security properties riding on it, so graceful
+    degradation (skip bad rows, keep good ones) is the more useful behavior
+    for a dashboard than an all-or-nothing reject."""
+    entries = []
+    for line in csv_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(',')]
+        if len(parts) != 3:
+            continue
+        host, lat_s, lon_s = parts
+        try:
+            lat = float(lat_s)
+            lon = float(lon_s)
+        except ValueError:
+            continue  # also naturally skips the header row ("Latitude"/"Longitude" don't parse as floats)
+        if not host or not (-90.0 <= lat <= 90.0) or not (-180.0 <= lon <= 180.0):
+            continue
+        entries.append({"host": host, "lat": lat, "lon": lon})
+    return entries
+
+
+def _georelays_cache_get():
+    with _GEORELAYS_CACHE_LOCK:
+        entries = _GEORELAYS_CACHE.get("entries")
+        if entries and (_time.time() - _GEORELAYS_CACHE["ts"]) < _GEORELAYS_CACHE_TTL:
+            return entries
+    return None
+
+
+def _georelays_cache_get_stale():
+    """Same as above but ignores the TTL — used only as a last-resort fallback
+    on a live fetch failure, so a transient GitHub hiccup doesn't take down
+    the whole feature if we already have a (possibly slightly old) copy."""
+    with _GEORELAYS_CACHE_LOCK:
+        return _GEORELAYS_CACHE.get("entries")
+
+
+def _georelays_cache_set(entries):
+    with _GEORELAYS_CACHE_LOCK:
+        _GEORELAYS_CACHE["entries"] = entries
+        _GEORELAYS_CACHE["ts"] = _time.time()
+
+
 def _compute_hrrr_future(lat, lon, w, h, total_minutes=180):
     """Find the freshest published HRRR run, fetch REFC for each target
     valid time, and render each to a color-mapped PNG at the requested
@@ -610,6 +717,10 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             self.handle_news()
         elif self.path.startswith("/weather"):
             self.handle_weather()
+        elif self.path.startswith("/geocode-search"):
+            self.handle_geocode_search()
+        elif self.path.startswith("/georelays"):
+            self.handle_georelays()
         elif self.path.startswith("/radar-meta"):
             self.handle_radar_meta()
         elif self.path.startswith("/radar-frame"):
@@ -3350,6 +3461,96 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps({"error": str(e)}).encode())
 
+    def handle_georelays(self):
+        """Serves bitchat's own real relay-location dataset (host,lat,lon) as
+        JSON, parsed server-side (via the module-level _parse_georelays_csv)
+        so the client only needs to run the small, testable distance/sort
+        math, not a CSV parser. Cached in-process for 6h; on a live fetch
+        failure, falls back to a stale cache if one exists rather than
+        failing the whole geo-chat relay-matching feature outright."""
+        entries = _georelays_cache_get()
+        if entries is None:
+            try:
+                req = urllib.request.Request(_GEORELAYS_SOURCE_URL, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, context=ssl_ctx, timeout=10) as r:
+                    csv_text = r.read().decode('utf-8', errors='replace')
+                fetched = _parse_georelays_csv(csv_text)
+                if fetched:
+                    _georelays_cache_set(fetched)
+                    entries = fetched
+            except Exception as e:
+                print(f"[georelays] fetch failed: {e}")
+        if entries is None:
+            entries = _georelays_cache_get_stale()
+        if entries is None:
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": "georelays fetch failed", "entries": []}).encode())
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "public, max-age=3600")
+        self.end_headers()
+        self.wfile.write(json.dumps({"entries": entries}).encode())
+
+
+    def handle_geocode_search(self):
+        """Free-text place-name search (Open-Meteo geocoding — free, no key),
+        returning up to `count` candidates. Added for the Nostr geohash
+        chat's location search (v2.9.75): unlike handle_weather's ZIP lookup
+        above, which expects exactly one confident match, this returns a
+        browsable list so the user can pick the right one (e.g. "Paris"
+        matching several countries) before jumping to a geohash channel
+        there. Same upstream API and request shape as handle_weather's own
+        geocoding call, just returning the raw candidate list instead of
+        picking one and feeding it into a weather fetch."""
+        params = parse_qs(urlparse(self.path).query)
+        q = (params.get('q', [''])[0] or '').strip()
+        try:
+            count = max(1, min(10, int(params.get('count', ['5'])[0])))
+        except (TypeError, ValueError):
+            count = 5
+        if not q:
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": "Provide q"}).encode())
+            return
+        try:
+            from urllib.parse import quote as uq
+            geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={uq(q)}&count={count}&language=en&format=json"
+            req = urllib.request.Request(geo_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, context=ssl_ctx, timeout=6) as r:
+                geo = json.loads(r.read())
+            results = []
+            for x in (geo.get('results') or []):
+                lat = x.get('latitude')
+                lon = x.get('longitude')
+                if lat is None or lon is None:
+                    continue
+                results.append({
+                    "name": x.get('name', ''),
+                    "admin1": x.get('admin1', ''),
+                    "country": x.get('country', ''),
+                    "lat": lat,
+                    "lon": lon,
+                })
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(json.dumps({"results": results}).encode())
+        except Exception as e:
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": str(e)}).encode())
+
 
     # ── Live radar (NOAA MRMS composite reflectivity — free, no API key) ──
     #
@@ -4546,42 +4747,219 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
         body = json.dumps(obj).encode()
         self.wfile.write(body)
 
+    def _parse_rss_items(self, raw):
+        """Parse an RSS 2.0 body into a list of news item dicts. Shared by
+        both the Yahoo Finance and Google News sources below -- both use
+        the same standard <item><title>/<link>/<pubDate>/<description> shape,
+        and both usually include a <source> tag with the real publisher
+        name. Parsing that separately from the title/link matters most for
+        Google News, whose <link> is an opaque news.google.com redirect
+        rather than a direct publisher URL, so it can't be used on its own
+        to show an accurate source in the UI the way Yahoo's direct links
+        can."""
+        items = []
+        for item in re.findall(r'<item>(.*?)</item>', raw, re.S):
+            def tag(t, it=item):
+                m = re.search(fr'<{t}[^>]*>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</{t}>', it, re.S)
+                return m.group(1).strip() if m else ''
+            title = html.unescape(tag('title'))
+            link_m = re.search(r'<link/>\s*(https?://[^\s<]+)', item, re.S)
+            link = link_m.group(1).strip() if link_m else tag('link')
+            pub = tag('pubDate')
+            desc = html.unescape(re.sub(r'<[^>]+>', '', tag('description')))[:200]
+            source = html.unescape(tag('source'))
+            # Google News appends " - Publisher" to the title itself on top
+            # of the separate <source> tag; drop the redundant suffix so the
+            # UI isn't showing the same publisher name twice.
+            if source and title.endswith(f' - {source}'):
+                title = title[:-(len(source) + 3)].strip()
+            if title:
+                d = {'title': title, 'link': link, 'pub': pub, 'desc': desc}
+                if source:
+                    d['source'] = source
+                items.append(d)
+            if len(items) >= 12: break
+        return items
+
+    def _fetch_yahoo_asset_news(self, sym):
+        """
+        Fetch recent news for an asset symbol via Yahoo Finance RSS.
+        Returns a list of item dicts (possibly empty). Raises on hard failure.
+
+        Headers matter here: a bare "Mozilla/5.0" UA with no Accept/Referer
+        gets silently stalled/blocked by Yahoo's bot detection on this feeds
+        subdomain far more often than on the query1/query2 JSON endpoints —
+        the same browser-shaped header set already used successfully
+        elsewhere in this file (fetch_v8_chart's HDR, handle_news's
+        DEFAULT_FEED_UA) fixes that.
+        """
+        from urllib.parse import quote as uq
+        rss_url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={uq(sym)}&region=US&lang=en-US"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "Accept": "application/rss+xml,application/xml,text/xml,*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://finance.yahoo.com",
+        }
+        req = urllib.request.Request(rss_url, headers=headers)
+        _t0 = _time.monotonic()
+        with urllib.request.urlopen(req, context=ssl_ctx, timeout=_ASSET_NEWS_YAHOO_TIMEOUT) as r:
+            status = r.status
+            raw = r.read().decode('utf-8', errors='replace')
+        elapsed = _time.monotonic() - _t0
+        items = self._parse_rss_items(raw)
+        if not items:
+            snippet = raw.strip().replace('\n', ' ')[:200]
+            print(f"[asset-news] {sym}: yahoo-rss HTTP {status} in {elapsed:.2f}s, 0 items parsed, body[:200]={snippet!r}")
+        return items
+
+    def _fetch_google_news_asset_news(self, query):
+        """
+        Secondary news source, tried only when Yahoo's RSS feed comes back
+        empty (or fails) for a symbol. Google News' consumer RSS search --
+        https://news.google.com/rss/search?q=... -- needs no API key and no
+        crumb/cookie (a completely different, much less locked-down auth
+        model than Yahoo's v7/v10 JSON endpoints), and is a long-established,
+        stable way to get a headline feed for an arbitrary search term,
+        which also makes it work for things Yahoo's ticker-only RSS never
+        covered anyway, like indices/futures/bonds (^GSPC, GC=F, ^TYX).
+
+        Known trade-off, worth being upfront about: Google News RSS <link>
+        values are opaque news.google.com/rss/articles/... redirects, not
+        direct publisher URLs. The headline/source/date shown in the list is
+        accurate regardless, but tapping through to read the full article
+        via handle_reader's server-side fetch may not always resolve --
+        Google's redirect can land on an interstitial that needs a real
+        browser's JS to complete the hop to the actual article, which this
+        server can't execute. handle_reader's existing "Couldn't extract
+        article content" + "Open in Browser" fallback already covers that
+        gracefully (a real browser tab's JS engine can follow it fine).
+        """
+        from urllib.parse import quote as uq
+        url = f"https://news.google.com/rss/search?q={uq(query)}&hl=en-US&gl=US&ceid=US:en"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "Accept": "application/rss+xml,application/xml,text/xml,*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        req = urllib.request.Request(url, headers=headers)
+        _t0 = _time.monotonic()
+        with urllib.request.urlopen(req, context=ssl_ctx, timeout=_ASSET_NEWS_GOOGLE_TIMEOUT) as r:
+            status = r.status
+            raw = r.read().decode('utf-8', errors='replace')
+        elapsed = _time.monotonic() - _t0
+        items = self._parse_rss_items(raw)
+        if not items:
+            snippet = raw.strip().replace('\n', ' ')[:200]
+            print(f"[asset-news] google-news query={query!r}: HTTP {status} in {elapsed:.2f}s, 0 items parsed, body[:200]={snippet!r}")
+        return items
+
     def handle_asset_news(self):
-        """Fetch recent news for an asset symbol via Yahoo Finance RSS."""
+        """Thin catch-all wrapper around _handle_asset_news_inner. However
+        unlikely, ANY unexpected exception in the real fetch/parse/cache
+        logic below -- not just the ones already anticipated and handled
+        inline -- must still end in a valid HTTP response; letting one
+        escape here would drop the connection with nothing sent at all,
+        which the browser surfaces as a network error ("News unavailable"),
+        indistinguishable from a genuine timeout. Belt-and-suspenders on top
+        of the inline try/excepts below, not a replacement for them."""
+        try:
+            self._handle_asset_news_inner()
+        except Exception as e:
+            print(f"[asset-news] unexpected error in handle_asset_news: {e}")
+            traceback.print_exc()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(json.dumps({'items': [], 'error': str(e)}).encode())
+            except Exception:
+                pass  # connection likely already gone; nothing more we can do
+
+    def _handle_asset_news_inner(self):
+        """Fetch recent news for an asset symbol: Yahoo Finance RSS first,
+        falling back to a Google News search only if Yahoo comes back empty
+        or fails outright, with a short cache so a transient failure of BOTH
+        sources doesn't blank out news that was just shown."""
         params = parse_qs(urlparse(self.path).query)
         sym = params.get('sym', [''])[0].strip()
+        name = params.get('name', [''])[0].strip()
         if not sym:
             self.send_response(400); self.end_headers(); return
+
+        now = _time.monotonic()
+        with _asset_news_cache_lock:
+            cached = _asset_news_cache.get(sym)
+        if cached and (now - cached[0]) < _ASSET_NEWS_TTL:
+            self._send_asset_news_json(sym, cached[1])
+            return
+
+        # A friendly display name (frontend-supplied, e.g. "Strategy" for
+        # MSTR, or "S&P 500" for ^GSPC) makes a far better Google News search
+        # term than the raw ticker; fall back to a small built-in table for
+        # common non-equity symbols, then to the raw ticker as a last resort.
+        query = name or _ASSET_NEWS_FRIENDLY_NAMES.get(sym.upper(), sym)
+
+        req_t0 = _time.monotonic()
+        items = []
+        hard_error = None
         try:
-            from urllib.parse import quote as uq
-            rss_url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={uq(sym)}&region=US&lang=en-US"
-            req = urllib.request.Request(rss_url, headers={"User-Agent":"Mozilla/5.0"})
-            with urllib.request.urlopen(req, context=ssl_ctx, timeout=8) as r:
-                raw = r.read().decode('utf-8', errors='replace')
-            items = []
-            for item in re.findall(r'<item>(.*?)</item>', raw, re.S):
-                def tag(t, it=item):
-                    m = re.search(fr'<{t}[^>]*>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</{t}>', it, re.S)
-                    return m.group(1).strip() if m else ''
-                title = tag('title')
-                link_m = re.search(r'<link/>\s*(https?://[^\s<]+)', item, re.S)
-                link = link_m.group(1).strip() if link_m else tag('link')
-                pub = tag('pubDate')
-                desc = re.sub(r'<[^>]+>', '', tag('description'))[:200]
-                if title:
-                    items.append({'title': title, 'link': link, 'pub': pub, 'desc': desc})
-                if len(items) >= 12: break
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(json.dumps({'items': items, 'sym': sym}).encode())
+            items = self._fetch_yahoo_asset_news(sym)
         except Exception as e:
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            self.wfile.write(json.dumps({'items': [], 'error': str(e)}).encode())
+            hard_error = e
+            print(f"[asset-news] {sym}: yahoo-rss failed after {_time.monotonic()-req_t0:.2f}s ({e}), trying Google News fallback")
+
+        if not items:
+            gn_t0 = _time.monotonic()
+            try:
+                gn_items = self._fetch_google_news_asset_news(query)
+                if gn_items:
+                    items = gn_items
+                    hard_error = None  # recovered via fallback
+            except Exception as e2:
+                print(f"[asset-news] {sym}: google-news fallback also failed after {_time.monotonic()-gn_t0:.2f}s ({e2})")
+                if hard_error is None:
+                    hard_error = e2
+
+        print(f"[asset-news] {sym}: total lookup took {_time.monotonic()-req_t0:.2f}s, {len(items)} item(s)")
+
+        if items:
+            with _asset_news_cache_lock:
+                _asset_news_cache[sym] = (now, items)
+            self._send_asset_news_json(sym, items)
+            return
+
+        if hard_error is not None:
+            # Both sources genuinely errored (as opposed to reaching Yahoo/
+            # Google fine and both legitimately having nothing) -- prefer a
+            # stale cached copy over blanking the section out entirely.
+            if cached:
+                print(f"[asset-news] {sym}: both sources failed, serving stale cache")
+                self._send_asset_news_json(sym, cached[1])
+            else:
+                print(f"[asset-news] {sym}: both sources failed, nothing cached: {hard_error}")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(json.dumps({'items': [], 'error': str(hard_error)}).encode())
+            return
+
+        # Both sources responded successfully and genuinely have nothing for
+        # this symbol -- cache the empty result too (still just the short
+        # TTL) so a symbol with no real news doesn't force a fresh live hit
+        # to both APIs on every single modal-open.
+        with _asset_news_cache_lock:
+            _asset_news_cache[sym] = (now, items)
+        self._send_asset_news_json(sym, items)
+
+    def _send_asset_news_json(self, sym, items):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(json.dumps({'items': items, 'sym': sym}).encode())
 
     def handle_primal_stats(self):
         """
