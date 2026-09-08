@@ -23,7 +23,7 @@ import urllib.parse
 from urllib.parse import urlparse, parse_qs, urljoin
 import http.client
 from email.utils import parsedate_to_datetime
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, date
 from zoneinfo import ZoneInfo
 
 PORT = 8082
@@ -687,6 +687,111 @@ def _compute_hrrr_future(lat, lon, w, h, total_minutes=180):
     raise last_err or RuntimeError("no HRRR run available")
 
 
+# ═══════════════════════════════════════════════════════
+#  NYSE HOLIDAY CALENDAR (server-side port of monitor.html's
+#  isNyseTradingDay/_nyseHolidaysForYear, kept in sync deliberately)
+# ═══════════════════════════════════════════════════════
+# BUG FIX (2026-09-07): handle_futures_price's wall-clock ET session check
+# only ever tested day-of-week (Mon-Fri) — it had NO concept of a NYSE
+# holiday. On a market holiday that falls on a weekday (e.g. Labor Day,
+# a Monday), clock_regular evaluated to True purely from the weekday+
+# time-of-day check, and — because the REGULAR-session guard below combines
+# it with Yahoo's own market_state via OR — this could force the REGULAR
+# branch even when the actual exchange was closed all day, dropping the
+# PRE/POST/FUT badge entirely and showing the dashboard as if the market
+# were open. monitor.html's client-side isNyseTradingDay/_nyseHolidaysForYear
+# already solved exactly this for the client's own cold-start wall-clock
+# fallback (see the "SESSION BADGE (holiday-aware PRE / POST...)" block) —
+# this is the same calendar/logic, ported to Python, now applied on the
+# SERVER side where the actual REGULAR/PRE/POST/CLOSED decision is made.
+def _nyse_easter_sunday(year):
+    """Anonymous Gregorian / Meeus algorithm — returns a date."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def _nyse_nth_weekday(year, month, weekday, n):
+    """nth occurrence (1-indexed) of `weekday` (Mon=0..Sun=6) in `month`."""
+    d = date(year, month, 1)
+    count = 0
+    while True:
+        if d.weekday() == weekday:
+            count += 1
+            if count == n:
+                return d
+        d = d + timedelta(days=1)
+
+
+def _nyse_last_weekday(year, month, weekday):
+    """Last occurrence of `weekday` (Mon=0..Sun=6) in `month`."""
+    if month == 12:
+        d = date(year + 1, 1, 1) - timedelta(days=1)
+    else:
+        d = date(year, month + 1, 1) - timedelta(days=1)
+    while d.weekday() != weekday:
+        d = d - timedelta(days=1)
+    return d
+
+
+def _nyse_observed(year, month, day):
+    """NYSE observance: Saturday -> preceding Friday, Sunday -> following Monday."""
+    d = date(year, month, day)
+    dow = d.weekday()  # Mon=0 ... Sun=6
+    if dow == 5:    # Saturday
+        d = d - timedelta(days=1)
+    elif dow == 6:  # Sunday
+        d = d + timedelta(days=1)
+    return d
+
+
+_nyse_holiday_cache = {}
+
+
+def _nyse_holidays_for_year(year):
+    if year in _nyse_holiday_cache:
+        return _nyse_holiday_cache[year]
+    days = set()
+    days.add(_nyse_observed(year, 1, 1))            # New Year's Day
+    days.add(_nyse_nth_weekday(year, 1, 0, 3))       # MLK Day (3rd Mon Jan)
+    days.add(_nyse_nth_weekday(year, 2, 0, 3))       # Presidents Day (3rd Mon Feb)
+    easter = _nyse_easter_sunday(year)
+    days.add(easter - timedelta(days=2))             # Good Friday
+    days.add(_nyse_last_weekday(year, 5, 0))         # Memorial Day (last Mon May)
+    days.add(_nyse_observed(year, 6, 19))            # Juneteenth
+    days.add(_nyse_observed(year, 7, 4))             # Independence Day
+    days.add(_nyse_nth_weekday(year, 9, 0, 1))       # Labor Day (1st Mon Sept)
+    days.add(_nyse_nth_weekday(year, 11, 3, 4))      # Thanksgiving (4th Thu Nov)
+    days.add(_nyse_observed(year, 12, 25))           # Christmas
+    _nyse_holiday_cache[year] = days
+    return days
+# NOTE: same known gap as monitor.html's isNyseTradingDay — this does not
+# account for NYSE half-days (1pm early close on the day before July 4th,
+# the day after Thanksgiving, and Christmas Eve). On those three days the
+# badge will show live/REGULAR until 4pm even though the exchange actually
+# closed at 1pm. Low-impact enough to leave as a known gap, matching the
+# client-side calendar's own documented limitation.
+
+
+def _is_nyse_trading_day(d):
+    """d: a datetime.date (ET wall-clock calendar date)."""
+    if d.weekday() >= 5:  # Sat/Sun
+        return False
+    return d not in _nyse_holidays_for_year(d.year)
+
+
 class ProxyHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=SERVE_DIR, **kwargs)
@@ -1284,8 +1389,9 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
         def _et_session_windows():
             """
             Compute NYSE session boundaries as UTC timestamps using the wall-clock ET time.
-            On weekends, rolls back to the most recent Friday so candle extraction
-            correctly identifies Friday's post-market candles (4–8 PM ET Friday).
+            Rolls back through weekends AND NYSE holidays to the most recent actual
+            trading day, so candle extraction correctly identifies that day's real
+            post-market candles (4-8 PM ET) instead of searching a day with no trades.
             """
             from datetime import datetime as _dt, timezone as _tz, timedelta as _td
             now_utc = _dt.now(_tz.utc)
@@ -1310,10 +1416,25 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             ref_et = now_et
             if ref_et.hour < 4:          # 12:00am–3:59am ET → still last night
                 ref_et = ref_et - _td(days=1)
-            if ref_et.weekday() == 5:    # Saturday → back 1 day to Friday
+            # HOLIDAY FIX (2026-09-08): the rollback below used to check only
+            # Sat(5)/Sun(6) — a NYSE holiday landing on a weekday (Labor Day,
+            # Thanksgiving, etc.) was left un-rolled-back, so ref_et stayed on
+            # the holiday itself. The candle-window loop a few lines below
+            # this function then searched for "today's" (the holiday's)
+            # pre/post-market candles, which don't exist — no trading
+            # happened — so it silently found nothing and fell all the way
+            # through to the plain last-close fallback, mislabeling the
+            # badge PRE instead of correctly carrying Friday's real
+            # post-market print as POST. Reported: VXUS/STRK (and similar
+            # ETFs/preferred stocks) showing PRE on Labor Day instead of
+            # carrying their real last post-market close. Use the same NYSE
+            # trading-day calendar the wall-clock REGULAR/PRE/POST decision
+            # above already uses (_is_nyse_trading_day) instead of a bare
+            # weekday check, so this rolls back through ANY number of
+            # consecutive non-trading days (a holiday, a holiday adjacent to
+            # a weekend, etc.), not just a plain Saturday/Sunday.
+            while not _is_nyse_trading_day(ref_et.date()):
                 ref_et = ref_et - _td(days=1)
-            elif ref_et.weekday() == 6:  # Sunday → back 2 days to Friday
-                ref_et = ref_et - _td(days=2)
             # Midnight of the reference trading day in ET, expressed as UTC
             midnight_et = _dt(ref_et.year, ref_et.month, ref_et.day, tzinfo=_tz.utc) - et_off
             # Next trading day after ref_et (skips the weekend), used to widen
@@ -1325,7 +1446,7 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             # of being discarded; if it doesn't, this window simply stays
             # empty past 8 PM and behavior is unchanged.
             next_day = ref_et + _td(days=1)
-            while next_day.weekday() >= 5:
+            while not _is_nyse_trading_day(next_day.date()):
                 next_day = next_day + _td(days=1)
             next_midnight_et = _dt(next_day.year, next_day.month, next_day.day, tzinfo=_tz.utc) - et_off
             return {
@@ -2023,25 +2144,34 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
         now_et = now_utc + et_offset
         dow = now_et.weekday()           # 0=Mon … 4=Fri, 5=Sat, 6=Sun
         hm  = now_et.hour * 60 + now_et.minute  # minutes since midnight ET
-        # NYSE regular session: Mon–Fri 9:30–16:00 ET
-        clock_regular = (0 <= dow <= 4) and (570 <= hm < 960)   # 9:30=570, 16:00=960
-        # NYSE pre-market: Mon–Fri 4:00–9:30 ET
-        clock_pre     = (0 <= dow <= 4) and (240 <= hm < 570)
-        # NYSE post-market: Mon–Fri 16:00–20:00 ET
-        clock_post    = (0 <= dow <= 4) and (960 <= hm < 1200)
+        # HOLIDAY FIX (2026-09-07): dow alone can't tell a real trading Monday
+        # apart from a market-holiday Monday (Labor Day, MLK Day, etc.) — both
+        # have 0<=dow<=4. Use the real NYSE holiday calendar (see
+        # _is_nyse_trading_day above, a server-side port of monitor.html's own
+        # isNyseTradingDay) so the session badge stays correct on any weekday
+        # holiday, not just weekends.
+        is_trading_day = _is_nyse_trading_day(now_et.date())
+        # NYSE regular session: trading days only, 9:30–16:00 ET
+        clock_regular = is_trading_day and (570 <= hm < 960)   # 9:30=570, 16:00=960
+        # NYSE pre-market: trading days only, 4:00–9:30 ET
+        clock_pre     = is_trading_day and (240 <= hm < 570)
+        # NYSE post-market: trading days only, 16:00–20:00 ET
+        clock_post    = is_trading_day and (960 <= hm < 1200)
         et_time_str = now_et.strftime('%a %H:%M')
-        print(f'[futures-price] wall-clock ET: {et_time_str} regular={clock_regular} pre={clock_pre} post={clock_post}, Yahoo says market_state={market_state}')
+        print(f'[futures-price] wall-clock ET: {et_time_str} regular={clock_regular} pre={clock_pre} post={clock_post} trading_day={is_trading_day}, Yahoo says market_state={market_state}')
 
         # ── REGULAR SESSION ──────────────────────────────────────────────────────
         # Trust clock over Yahoo's marketState (Yahoo can lag 1-5 min at open/close).
         # clock_post acts as a hard override: if wall clock says it's past 4 PM ET,
         # NEVER route to REGULAR even if Yahoo still says 'REGULAR' (stale lag).
         # Similarly clock_pre overrides stale REGULAR at open (shouldn't happen but safe).
-        # Weekend guard (dow 5=Sat, 6=Sun): Yahoo sometimes returns marketState='REGULAR'
-        # on Saturday/Sunday before it refreshes — clock_regular is already False on weekends,
-        # but the Yahoo state alone could still slip through. Block it explicitly.
-        clock_weekend = (dow >= 5)
-        if (market_state == 'REGULAR' or clock_regular) and not clock_post and not clock_pre and not clock_weekend and base_price > 0:
+        # Non-trading-day guard (weekend OR a NYSE holiday, see is_trading_day above):
+        # Yahoo sometimes returns marketState='REGULAR' on a day the exchange is
+        # actually closed before it refreshes — clock_regular is already False on
+        # a non-trading day, but the Yahoo state alone could still slip through
+        # via the `or` just below. Block it explicitly, holidays included.
+        clock_non_trading = not is_trading_day
+        if (market_state == 'REGULAR' or clock_regular) and not clock_post and not clock_pre and not clock_non_trading and base_price > 0:
             print(f'[REGULAR] {symbol}: {base_price:.2f} ({base_pct:+.2f}%) clock={clock_regular} yahoo={market_state}')
             send_result({'symbol': symbol, 'price': base_price, 'pct': base_pct,
                          'prev': base_prev, 'marketState': 'REGULAR',
@@ -2139,15 +2269,28 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                              'isFutures': False, 'futuresSym': futures_sym,
                              'hasExtendedData': True, 'asOf': real_asof})
                 return
-            # Genuine pre-market gap: no pre-market AND no post-market/overnight
-            # data at all (e.g. brand-new listing, or a symbol that never had a
-            # post-market print). Show last regular-session close labeled PRE
-            # so the UI badge still appears and the sparkline fetches
-            # includePrePost candles if/when real data shows up.
+            # BUG FIX (2026-09-07, explicit user rule): "no pre-market AND no
+            # post-market/overnight data at all" means the most recent thing
+            # we're showing is still yesterday's regular close — i.e. exactly
+            # the "haven't gotten new data yet" case, same as the post_price
+            # branch just above. This used to label it 'PRE', which reads as
+            # "live/updating" — wrong on two counts: (1) nothing here is live,
+            # it's the same last-close value case 2 above already correctly
+            # calls POST; (2) on a holiday, Yahoo often has no post-market
+            # print for a given symbol at all yet still reports market_state
+            # 'PRE' all day, so this branch — not the rare "brand-new listing"
+            # edge case it was originally written for — became the ACTUAL,
+            # common path hit for ordinary stocks/ETFs, incorrectly badging
+            # them PRE while a sibling symbol with real post-market data
+            # correctly showed POST for the identical "just showing yesterday's
+            # close" situation. Per explicit rule: PRE is reserved for when we
+            # actually have new (live) data; POST covers every case where the
+            # prior close is still all we've got, regardless of which upstream
+            # field it came from.
             if base_price > 0:
-                print(f"[PRE gap] {symbol}: no pre-market or post-market data at all, showing last close {base_price:.2f}")
+                print(f"[stale-close] {symbol}: no pre-market or post-market data at all, showing last close {base_price:.2f} as POST")
                 send_result({'symbol': symbol, 'price': base_price, 'pct': base_pct,
-                             'prev': base_prev, 'marketState': 'PRE',
+                             'prev': base_prev, 'marketState': 'POST',
                              'isFutures': False, 'futuresSym': futures_sym,
                              'hasExtendedData': False, 'asOf': as_of})
                 return
@@ -2191,12 +2334,19 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
 
         # ── LAST RESORT: stale close (better than nothing) ───────────────────────
         if base_price > 0:
-            # Use clock-derived state so PRE/POST badges show even when Yahoo returns
-            # a stale 'CLOSED' or 'UNKNOWN' state during extended hours.
-            stale_state = ('PRE' if clock_pre else
-                           'POST' if clock_post else
-                           market_state)
-            print(f"[STALE] {symbol}: no live data, showing last close {base_price:.2f} state={stale_state}")
+            # BUG FIX (2026-09-07, explicit user rule): this branch is only ever
+            # reached with zero live pre/post/futures data of any kind — the
+            # PRE-MARKET and POST-MARKET branches above already return directly
+            # (now always labeled POST when base_price is all they have too, see
+            # the matching fix a few lines up) whenever clock_pre/clock_post is
+            # true and base_price>0, so by the time execution falls through to
+            # here neither of those can still be true. The old ternary's 'PRE'/
+            # market_state branches were therefore unreachable in practice, but
+            # even in the abstract they'd violate the same rule: nothing here is
+            # live, so the badge should always read POST, never a raw Yahoo
+            # state or a wall-clock guess implying a live update is imminent.
+            stale_state = 'POST'
+            print(f"[STALE] {symbol}: no live data, showing last close {base_price:.2f} as {stale_state}")
             send_result({'symbol': symbol, 'price': base_price, 'pct': base_pct,
                          'prev': base_prev, 'marketState': stale_state,
                          'isFutures': False, 'futuresSym': futures_sym,
