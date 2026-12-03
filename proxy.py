@@ -84,6 +84,15 @@ _asset_news_cache = {}
 _asset_news_cache_lock = threading.Lock()
 _ASSET_NEWS_TTL = 300  # 5 minutes
 
+# Article-preview fallback cache: url -> (fetched_at_monotonic, preview_text)
+# Used when an RSS item's own <description> is blank -- see handle_article_preview
+# below. An article's own text doesn't change once published, so this is cached
+# generously (6h) purely to avoid re-fetching the same page across repeat news
+# refreshes/other viewers hitting this same proxy for the same story.
+_article_preview_cache = {}
+_article_preview_cache_lock = threading.Lock()
+_ARTICLE_PREVIEW_TTL = 6 * 3600
+
 # Per-source timeouts for handle_asset_news' Yahoo-then-Google-News fallback
 # chain. In the wild, a real "Yahoo just hangs" failure (as opposed to a fast
 # rejection) combined with then ALSO hanging the full Google News timeout
@@ -792,6 +801,99 @@ def _is_nyse_trading_day(d):
     return d not in _nyse_holidays_for_year(d.year)
 
 
+# ---------------------------------------------------------------------------
+# Mempool mini view (header widget) — /mempool-mini
+# One combined, short-cached call so the header widget makes a single request
+# per poll and mempool.space sees at most one upstream pair every ~10s no
+# matter how many tabs/polls hit this proxy. On an upstream failure the last
+# good copy is served (flagged stale) instead of blanking the widget.
+# ---------------------------------------------------------------------------
+_MEMPOOL_MINI_TTL = 10
+_mempool_mini_cache = {"ts": 0.0, "data": None}
+_mempool_mini_lock = threading.Lock()
+_mempool_mini_fetch_lock = threading.Lock()
+
+def _parse_mempool_mini(blocks_json, mempool_blocks_json):
+    """Pure parser (kept separate so it can be tested without a network).
+    blocks_json: /api/v1/blocks (newest first). mempool_blocks_json:
+    /api/v1/fees/mempool-blocks (projected next blocks, soonest first) or
+    None. Returns {"blocks": [...up to 3 newest mined...], "next": {...}|None}.
+    Raises ValueError if there is no usable mined block at all."""
+    out_blocks = []
+    for b in (blocks_json or []):
+        if not isinstance(b, dict) or b.get("height") is None:
+            continue
+        ex = b.get("extras") or {}
+        pool = (ex.get("pool") or {}).get("name") or "Unknown"
+        fr = ex.get("feeRange") or []
+        out_blocks.append({
+            "height": b.get("height"),
+            "id": b.get("id"),
+            "ts": b.get("timestamp"),
+            "txs": b.get("tx_count"),
+            "fee": ex.get("medianFee"),
+            "fee_lo": fr[0] if len(fr) > 0 else None,
+            "fee_hi": fr[-1] if len(fr) > 0 else None,
+            "pool": pool,
+        })
+        if len(out_blocks) >= 3:
+            break
+    if not out_blocks:
+        raise ValueError("no usable blocks in mempool.space response")
+    nxt = None
+    if isinstance(mempool_blocks_json, list) and mempool_blocks_json \
+            and isinstance(mempool_blocks_json[0], dict):
+        m = mempool_blocks_json[0]
+        fr = m.get("feeRange") or []
+        nxt = {
+            "txs": m.get("nTx"),
+            "fee": m.get("medianFee"),
+            "fee_lo": fr[0] if len(fr) > 0 else None,
+            "fee_hi": fr[-1] if len(fr) > 0 else None,
+            "vsize": m.get("blockVSize"),
+        }
+    return {"blocks": out_blocks, "next": nxt}
+
+def _mempool_mini_get_json(path):
+    req = urllib.request.Request(_MEMPOOL_BASE + path, headers={
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json",
+        "Referer": "https://mempool.space/",
+    })
+    with urllib.request.urlopen(req, context=ssl_ctx, timeout=8) as r:
+        return json.loads(r.read().decode("utf-8", errors="replace"))
+
+def _mempool_mini_data():
+    """Returns (data, stale). Fresh cache -> served as-is; otherwise one
+    upstream attempt (serialized so concurrent callers don't stampede);
+    on failure the last good copy is returned with stale=True, or None."""
+    now = _time.time()
+    with _mempool_mini_lock:
+        c = dict(_mempool_mini_cache)
+    if c["data"] is not None and now - c["ts"] < _MEMPOOL_MINI_TTL:
+        return c["data"], False
+    with _mempool_mini_fetch_lock:
+        now = _time.time()
+        with _mempool_mini_lock:
+            c = dict(_mempool_mini_cache)
+        if c["data"] is not None and now - c["ts"] < _MEMPOOL_MINI_TTL:
+            return c["data"], False
+        try:
+            blocks = _mempool_mini_get_json("/api/v1/blocks")
+            try:
+                mb = _mempool_mini_get_json("/api/v1/fees/mempool-blocks")
+            except Exception as e:
+                print(f"[mempool-mini] mempool-blocks failed (blocks ok): {e}")
+                mb = None
+            data = _parse_mempool_mini(blocks, mb)
+            with _mempool_mini_lock:
+                _mempool_mini_cache["ts"] = _time.time()
+                _mempool_mini_cache["data"] = data
+            return data, False
+        except Exception as e:
+            print(f"[mempool-mini] fetch failed: {e}")
+            return c["data"], True
+
 class ProxyHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=SERVE_DIR, **kwargs)
@@ -826,6 +928,8 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             self.handle_geocode_search()
         elif self.path.startswith("/georelays"):
             self.handle_georelays()
+        elif self.path.startswith("/mempool-mini"):
+            self.handle_mempool_mini()
         elif self.path.startswith("/radar-meta"):
             self.handle_radar_meta()
         elif self.path.startswith("/radar-frame"):
@@ -852,6 +956,8 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             self.handle_miners_get()
         elif self.path.startswith("/ogp?"):
             self.handle_ogp()
+        elif self.path.startswith("/article-preview?"):
+            self.handle_article_preview()
         else:
             super().do_GET()
 
@@ -3068,6 +3174,133 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             print(f"[ogp] {url} failed: {e}")
             self.json_response({"title":"","description":"","image":"","site":"","url":url,"error":str(e)})
 
+    @staticmethod
+    def _extract_preview_text(raw_html):
+        """Cheap first-sentence-or-two extraction from a raw article HTML page.
+
+        Deliberately NOT full Readability-quality extraction -- that's what
+        /reader + the client-side Readability library are for, in the
+        article-detail modal. This only needs a short, good-enough snippet
+        for a list row, so a single-pass regex extraction is used instead of
+        a heavier dependency: drop non-content blocks, prefer a real
+        <article> block when present, strip remaining tags, split into
+        sentences, keep the first one or two.
+
+        Returns '' if nothing usable was found -- caller/client both treat
+        that exactly like any other failed attempt (leave the row blank),
+        never as an error.
+        """
+        html_ = raw_html
+        # Drop non-content blocks outright so their text never leaks into the
+        # extracted snippet (nav links, cookie-banner copy, footer boilerplate,
+        # embedded scripts/styles).
+        for tag in ('script', 'style', 'noscript', 'header', 'footer', 'nav', 'aside', 'form'):
+            html_ = re.sub(rf'<{tag}\b[^>]*>.*?</{tag}>', ' ', html_, flags=re.I | re.S)
+        # Prefer a real <article> block when the page has one -- much less
+        # likely to include sidebar/related-stories text than the full <body>.
+        art_m = re.search(r'<article\b[^>]*>(.*?)</article>', html_, re.I | re.S)
+        body_html = art_m.group(1) if art_m else html_
+        # Mark block-level boundaries as newlines BEFORE stripping tags, so a
+        # byline/dateline div sitting right before the real lead paragraph
+        # (e.g. <div class="byline">By Jane Doe</div><p>The Fed...</p>) can't
+        # run on into it as one continuous "sentence" once tags are gone --
+        # each block becomes its own line instead.
+        body_html = re.sub(r'<(?:p|div|li|h[1-6]|br|article|section)\b[^>]*>', '\n', body_html, flags=re.I)
+        body_html = re.sub(r'</(?:p|div|li|h[1-6]|article|section)\s*>', '\n', body_html, flags=re.I)
+        # Strip all remaining (inline) tags, decode entities.
+        text = re.sub(r'<[^>]+>', '', body_html)
+        text = html.unescape(text)
+        # Collapse horizontal whitespace within a line, but keep the line
+        # breaks from the block-boundary markers above as paragraph splits.
+        lines = [re.sub(r'[ \t]+', ' ', ln).strip() for ln in text.split('\n')]
+        # Skip empty lines and very short fragments (byline/dateline/nav-crumb
+        # noise like "By Jane Doe" or "Share this article") -- a real lead
+        # paragraph is essentially never under ~25 characters.
+        lines = [ln for ln in lines if len(ln) >= 25]
+        if not lines:
+            return ''
+        lead = lines[0]
+        # Split the lead paragraph into sentences on '. '/'? '/'! ' followed
+        # by a capital/digit/quote-mark or end of string -- good enough for a
+        # short preview snippet, not meant to be a general-purpose tokenizer.
+        sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z0-9"\u201C])', lead)
+        sentences = [s.strip() for s in sentences if s.strip()]
+        if not sentences:
+            return ''
+        out = sentences[0]
+        if len(out) < 200 and len(sentences) > 1:
+            out = out + ' ' + sentences[1]
+        # Same 220-char truncation-at-a-word-boundary convention already used
+        # for RSS descriptions elsewhere in this file, so a fallback preview
+        # reads consistently with a real one.
+        if len(out) > 220:
+            cut = out[:220].rsplit(' ', 1)[0].rstrip(' .,;:-')
+            out = cut + '…'
+        return out
+
+    def handle_article_preview(self):
+        """Fallback preview text for a news item whose RSS <description> was
+        blank -- fetches the article page itself and extracts the first
+        sentence or two of real body text, so the "All News" panel isn't
+        left with an empty preview line just because an outlet's own feed
+        didn't include a synopsis for that particular item.
+        """
+        qs = parse_qs(urlparse(self.path).query)
+        url = qs.get("url", [None])[0]
+        if not url:
+            self.send_error(400, "Missing url"); return
+
+        now = _time.time()
+        with _article_preview_cache_lock:
+            cached = _article_preview_cache.get(url)
+            if cached and (now - cached[0]) < _ARTICLE_PREVIEW_TTL:
+                self.json_response({"preview": cached[1], "url": url, "cached": True})
+                return
+
+        def _do_fetch():
+            hdrs = {
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Accept-Encoding": "gzip, deflate",
+                "Referer": "https://www.google.com/",
+                "Upgrade-Insecure-Requests": "1",
+            }
+            req = urllib.request.Request(url, headers=hdrs)
+            ctx = ssl_ctx if url.startswith("https://") else None
+            return _fetch_with_deadline(req, ctx, 6, 8)
+
+        try:
+            try:
+                data, ct = _do_fetch()
+            except Exception as e:
+                print(f"[article-preview] {url} failed ({e}) — retrying once")
+                data, ct = _do_fetch()
+
+            # Some hosts gzip/deflate the body even when not explicitly
+            # requested -- decompress by magic-byte sniffing, same as /ogp.
+            if data[:2] == b"\x1f\x8b":
+                import gzip as _gzip
+                try: data = _gzip.decompress(data)
+                except Exception: pass
+            elif data[:2] in (b"\x78\x9c", b"\x78\x01", b"\x78\xda"):
+                import zlib as _zlib
+                try: data = _zlib.decompress(data)
+                except Exception: pass
+
+            raw = data[:600000].decode("utf-8", errors="replace")
+            preview = self._extract_preview_text(raw)
+
+            with _article_preview_cache_lock:
+                _article_preview_cache[url] = (_time.time(), preview)
+                if len(_article_preview_cache) > 2000:
+                    for k in list(_article_preview_cache.keys())[:500]:
+                        del _article_preview_cache[k]
+
+            self.json_response({"preview": preview, "url": url})
+        except Exception as e:
+            print(f"[article-preview] {url} failed: {e}")
+            self.json_response({"preview": "", "url": url, "error": str(e)})
 
     # ── Persistent cookie jar (lives for the proxy process lifetime) ─────────
     _cookie_jar = {}
@@ -3610,6 +3843,26 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(json.dumps({"error": str(e)}).encode())
+
+    def handle_mempool_mini(self):
+        """Header mempool widget feed: newest mined blocks + projected next
+        block, from one short-cached upstream pair. See _mempool_mini_data."""
+        data, stale = _mempool_mini_data()
+        if data is None:
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": "mempool.space unavailable", "blocks": []}).encode())
+            return
+        body = dict(data)
+        body["stale"] = bool(stale)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
 
     def handle_georelays(self):
         """Serves bitchat's own real relay-location dataset (host,lat,lon) as
