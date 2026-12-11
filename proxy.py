@@ -13,6 +13,7 @@ import os
 import ssl
 import re
 import html
+from html.parser import HTMLParser as _HTMLParser
 import threading
 import io
 import time as _time
@@ -801,6 +802,324 @@ def _is_nyse_trading_day(d):
     return d not in _nyse_holidays_for_year(d.year)
 
 
+# 23/5 TRADING (Nasdaq + NYSE Arca, live since Sun 2026-12-06 9:00pm ET).
+# Exchange sessions in ET: NIGHT 21:00-04:00, PRE 04:00-09:30, REGULAR
+# 09:30-16:00, POST 16:00-20:00, then a one-hour maintenance pause 20:00-21:00
+# (tagged POST). The trading week runs Sun 9pm -> Fri 8pm, so a night session
+# only exists when the NEXT calendar day is a trading day (Sun-Thu nights).
+# Pure function of the ET wall-clock so it can be unit-tested in isolation.
+def _session_clock(now_et):
+    """now_et: ET wall-clock datetime. Returns dict of booleans
+    regular/pre/post/night/trading_day for the exchange session `now_et` is in."""
+    from datetime import timedelta as _td
+    hm = now_et.hour * 60 + now_et.minute
+    today = _is_nyse_trading_day(now_et.date())
+    tomorrow = _is_nyse_trading_day(now_et.date() + _td(days=1))
+    return {
+        'trading_day': today,
+        'regular': today and (570 <= hm < 960),
+        'pre':     today and (240 <= hm < 570),
+        'post':    today and (960 <= hm < 1200),
+        # 21:00-24:00 on the eve of a trading day, OR 00:00-04:00 on a trading day
+        'night':   (hm >= 1260 and tomorrow) or (hm < 240 and today),
+    }
+
+
+def _ts_in_night_session(ts, et_offset):
+    """True if unix timestamp `ts` falls in an overnight-session hour
+    (21:00-04:00 ET). Used to tag a CARRIED price by the session it was
+    actually struck in (e.g. a 3:50am night print still showing at 4:05am)."""
+    from datetime import datetime as _dt, timezone as _tz
+    if not ts:
+        return False
+    h = (_dt.fromtimestamp(ts, _tz.utc) + et_offset).hour
+    return h >= 21 or h < 4
+
+
+# ---------------------------------------------------------------------------
+# Yahoo cookie + crumb session. Yahoo's quote endpoints (v7 quote, quoteSummary)
+# now reject requests that lack a session cookie and ?crumb=, and those are the
+# only endpoints that carry the "Overnight" price (overnightMarketPrice/Time) --
+# the v8 chart feed does not. Unauthenticated calls fail silently, which left the
+# NIGHT price frozen at the 8pm print. Cached 30 min; failed attempts are
+# throttled so a blocked network can't cause a request storm.
+# ---------------------------------------------------------------------------
+_YF_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+          '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36')
+_yf_session = {'opener': None, 'crumb': None, 'ts': 0.0, 'fail_ts': 0.0}
+_yf_session_lock = threading.Lock()
+_YF_CRUMB_TTL = 1800
+
+
+def _yahoo_session(force=False):
+    """Returns (opener, crumb), or (None, None) if a crumb can't be obtained."""
+    import http.cookiejar
+    with _yf_session_lock:
+        now = _time.time()
+        if not force and _yf_session['crumb'] and now - _yf_session['ts'] < _YF_CRUMB_TTL:
+            return _yf_session['opener'], _yf_session['crumb']
+        if now - _yf_session['fail_ts'] < 30:
+            return None, None
+        try:
+            jar = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(
+                urllib.request.HTTPCookieProcessor(jar),
+                urllib.request.HTTPSHandler(context=ssl_ctx))
+            hdrs = {'User-Agent': _YF_UA, 'Accept': '*/*'}
+            for seed in ('https://fc.yahoo.com', 'https://finance.yahoo.com'):
+                try:
+                    opener.open(urllib.request.Request(seed, headers=hdrs), timeout=8).read(256)
+                except urllib.error.HTTPError:
+                    pass   # fc.yahoo.com answers 404 but still sets the cookie
+                except Exception:
+                    continue
+                if len(jar):
+                    break
+            with opener.open(urllib.request.Request(
+                    'https://query1.finance.yahoo.com/v1/test/getcrumb', headers=hdrs), timeout=8) as r:
+                crumb = r.read().decode('utf-8', 'ignore').strip()
+            if not crumb or '<' in crumb or ' ' in crumb or len(crumb) > 40:
+                raise RuntimeError(f'unusable crumb response: {crumb[:40]!r}')
+            _yf_session.update(opener=opener, crumb=crumb, ts=now)
+            print(f"[yahoo-crumb] session established (crumb len {len(crumb)})")
+            return opener, crumb
+        except Exception as ex:
+            _yf_session['fail_ts'] = now
+            print(f"[yahoo-crumb] could not obtain crumb: {ex}")
+            return None, None
+
+
+def _yahoo_crumb_get_json(url, timeout=8):
+    """GET a Yahoo JSON endpoint with cookie+crumb; refreshes the session once on 401/403."""
+    last = None
+    for attempt in (0, 1):
+        opener, crumb = _yahoo_session(force=(attempt == 1))
+        if not crumb:
+            raise RuntimeError('no yahoo crumb')
+        full = f"{url}{'&' if '?' in url else '?'}crumb={urllib.parse.quote(crumb)}"
+        try:
+            with opener.open(urllib.request.Request(
+                    full, headers={'User-Agent': _YF_UA, 'Accept': 'application/json'}),
+                    timeout=timeout) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code in (401, 403) and attempt == 0:
+                continue
+            raise
+    raise last
+
+
+# ---------------------------------------------------------------------------
+# Overnight price from Yahoo's quote PAGE. Yahoo's JSON APIs (v7 quote, quoteSummary,
+# v8 chart) do NOT carry the 8pm-4am "Overnight" (Blue Ocean / BOATS) price -- they
+# return overnightMarketPrice=null and the chart stops at 7:58pm. The quote page itself
+# does: its embedded data holds overnightMarketTime followed by overnightMarketPrice
+# {raw:...} next to "symbol":"<SYM>" (and the HTML has data-testid="qsp-overnight-price").
+# The page is ~1 MB, so results (including failures) are cached per symbol.
+# ---------------------------------------------------------------------------
+_YF_PAGE_TTL = 20
+_yf_page_cache = {}        # SYM -> (fetched_at, result_or_None)
+_yf_page_locks = {}
+_yf_page_locks_guard = threading.Lock()
+_OV_TIME_PRICE = re.compile(
+    r'overnightMarketTime\\*"\s*:\s*(\d{9,11})\s*,\s*\\*"overnightMarketPrice\\*"\s*:\s*\{\s*\\*"raw\\*"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
+_OV_PRICE_TIME = re.compile(
+    r'overnightMarketPrice\\*"\s*:\s*\{\s*\\*"raw\\*"\s*:\s*([0-9]+(?:\.[0-9]+)?)[^{}]*\}\s*,\s*\\*"overnightMarketTime\\*"\s*:\s*(\d{9,11})')
+_OV_HTML_PRICE = re.compile(r'data-testid="qsp-overnight-price"[^>]*>\s*([0-9][0-9,]*(?:\.[0-9]+)?)')
+
+
+def _parse_yahoo_overnight_html(html, sym):
+    """Pure parser. Returns {'price','time','source'} or None."""
+    sym_pat = re.compile(r'\\*"symbol\\*"\s*:\s*\\*"' + re.escape(sym.upper()) + r'\\*"')
+    cands = [(int(m.group(1)), float(m.group(2)), m.end()) for m in _OV_TIME_PRICE.finditer(html)]
+    cands += [(int(m.group(2)), float(m.group(1)), m.end()) for m in _OV_PRICE_TIME.finditer(html)]
+    # Prefer the data block that is confirmed to belong to THIS symbol
+    # (the page can also embed other symbols' quotes).
+    for t, p, end in sorted(cands, key=lambda c: -c[0]):
+        if p > 0 and sym_pat.search(html, max(0, end - 1500), end + 1500):
+            return {'price': p, 'time': t, 'source': 'page-json'}
+    # Fallback: the visible overnight price element (belongs to the page's own symbol).
+    m = _OV_HTML_PRICE.search(html)
+    if m and 'marketIcon OVERNIGHT' in html:
+        try:
+            p = float(m.group(1).replace(',', ''))
+        except ValueError:
+            return None
+        if p > 0:
+            return {'price': p, 'time': int(_time.time()), 'source': 'page-html'}
+    return None
+
+
+def _yahoo_overnight_from_page(sym, force=False):
+    """Cached fetch + parse of finance.yahoo.com/quote/<SYM>. Never raises."""
+    key = sym.upper()
+    with _yf_page_locks_guard:
+        lock = _yf_page_locks.setdefault(key, threading.Lock())
+    with lock:
+        now = _time.time()
+        hit = _yf_page_cache.get(key)
+        if hit and not force and now - hit[0] < _YF_PAGE_TTL:
+            return hit[1]
+        result = None
+        try:
+            req = urllib.request.Request(
+                'https://finance.yahoo.com/quote/' + urllib.parse.quote(key) + '/',
+                headers={'User-Agent': _YF_UA, 'Accept': 'text/html,application/xhtml+xml',
+                         'Accept-Language': 'en-US,en;q=0.9'})
+            with urllib.request.urlopen(req, context=ssl_ctx, timeout=12) as r:
+                html = r.read().decode('utf-8', 'ignore')
+            result = _parse_yahoo_overnight_html(html, key)
+            print(f"[overnight-page] {key}: " + (f"{result['price']} @ {result['time']} via {result['source']}" if result else "no overnight data on page"))
+        except Exception as ex:
+            print(f"[overnight-page] {key}: fetch failed: {ex}")
+        _yf_page_cache[key] = (now, result)
+        return result
+
+
+# ---------------------------------------------------------------------------
+# Overnight price history. Yahoo's chart feed has no candles for the 9pm-4am overnight
+# session (they stop at ~8pm and resume at the 4am pre-market), so the sparkline would freeze.
+# Every overnight price the proxy reads (see _yahoo_overnight_from_page) is recorded here as a
+# (time, price) point -- one per minute -- persisted to a small file so a restart keeps the night,
+# and merged into /yahoo chart responses by timestamp. Yahoo's own candles always win any overlap,
+# so when Yahoo's 4am pre-market candles (or any real overnight candles) appear they simply extend
+# or replace our points: no switch-over logic.
+# ---------------------------------------------------------------------------
+_ONH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".overnight_history.json")
+_ONH_RETAIN_S = 36 * 3600
+_ONH_SAVE_EVERY_S = 30
+_onh = {}                       # SYM -> {minute_start_ts: [print_ts, price]}
+_onh_lock = threading.Lock()
+_onh_state = {'dirty': False, 'last_save': 0.0}
+
+
+def _onh_prune_locked(now):
+    cutoff = now - _ONH_RETAIN_S
+    for sym in list(_onh):
+        pts = _onh[sym]
+        for k in [k for k, v in pts.items() if v[0] < cutoff]:
+            del pts[k]
+        if not pts:
+            del _onh[sym]
+
+
+def _onh_load():
+    try:
+        if os.path.exists(_ONH_FILE):
+            with open(_ONH_FILE, 'r') as f:
+                raw = json.load(f)
+            now = _time.time()
+            with _onh_lock:
+                _onh.clear()
+                for sym, pts in (raw or {}).items():
+                    clean = {}
+                    for k, v in pts.items():
+                        try:
+                            clean[int(k)] = [int(v[0]), float(v[1])]
+                        except Exception:
+                            continue
+                    if clean:
+                        _onh[str(sym).upper()] = clean
+                _onh_prune_locked(now)
+    except Exception as ex:
+        print(f"[overnight-history] could not load {_ONH_FILE}: {ex} (starting empty)")
+        with _onh_lock:
+            _onh.clear()
+
+
+def _onh_save(force=False):
+    now = _time.time()
+    with _onh_lock:
+        if not _onh_state['dirty']:
+            return
+        if not force and now - _onh_state['last_save'] < _ONH_SAVE_EVERY_S:
+            return
+        _onh_prune_locked(now)
+        snap = {sym: {str(k): v for k, v in pts.items()} for sym, pts in _onh.items()}
+        _onh_state['dirty'] = False
+        _onh_state['last_save'] = now
+    try:
+        tmp = _ONH_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(snap, f)
+        os.replace(tmp, _ONH_FILE)
+    except Exception as ex:
+        print(f"[overnight-history] save failed: {ex}")
+        with _onh_lock:
+            _onh_state['dirty'] = True
+
+
+def _onh_record(sym, ts, price):
+    """Remember one overnight print (one slot per minute, the latest print in that minute wins)."""
+    try:
+        ts = int(ts); price = float(price)
+    except Exception:
+        return
+    if not sym or ts <= 0 or price <= 0:
+        return
+    key = sym.upper()
+    with _onh_lock:
+        pts = _onh.setdefault(key, {})
+        slot = ts // 60 * 60
+        cur = pts.get(slot)
+        if cur is None or ts >= cur[0]:
+            if cur is None or cur[1] != price or cur[0] != ts:
+                pts[slot] = [ts, price]
+                _onh_state['dirty'] = True
+    _onh_save()
+
+
+def _onh_merge_into_chart(data, sym, interval, now=None):
+    """Add recorded overnight points to a Yahoo v8 chart response (in place). Yahoo candles win any
+    overlap. Returns how many points were added. Never raises past its caller's try/except."""
+    m = re.fullmatch(r'(\d+)m', interval or '')
+    key = (sym or '').upper()
+    if not m or not key or key.endswith('=F') or key.startswith('^'):
+        return 0
+    step = int(m.group(1)) * 60
+    with _onh_lock:
+        pts = [tuple(v) for v in _onh.get(key, {}).values()]
+    if not pts:
+        return 0
+    res = data['chart']['result'][0]
+    ts_list = res.get('timestamp') or []
+    ind = res.get('indicators') or {}
+    q = (ind.get('quote') or [None])[0]
+    if not ts_list or not q or not isinstance(q.get('close'), list) or len(q['close']) != len(ts_list):
+        return 0
+    series = {k: v for k, v in q.items() if isinstance(v, list)}
+    if any(len(v) != len(ts_list) for v in series.values()):
+        return 0
+    occupied = {t // step * step for t, c in zip(ts_list, q['close']) if t is not None and c is not None}
+    first_ts = min(t for t in ts_list if t is not None)
+    now = now or _time.time()
+    new = {}
+    for t, p in sorted(pts):                     # oldest first, so the latest print per bucket wins
+        k = t // step * step
+        if k in occupied or k < first_ts or k > now + 120:
+            continue
+        new[k] = p
+    if not new:
+        return 0
+    rows = []
+    for i, t in enumerate(ts_list):
+        rows.append((t if t is not None else 0, {k: v[i] for k, v in series.items()}))
+    for k, p in new.items():
+        rows.append((k, {n: (0 if n == 'volume' else p) for n in series}))
+    rows.sort(key=lambda r: r[0])
+    res['timestamp'] = [r[0] for r in rows]
+    for n in series:
+        q[n] = [r[1].get(n) for r in rows]
+    ind.pop('adjclose', None)                    # intraday charts don't use it; lengths would no longer match
+    return len(new)
+
+
+_onh_load()
+import atexit as _atexit
+_atexit.register(lambda: _onh_save(force=True))
+
+
 # ---------------------------------------------------------------------------
 # Mempool mini view (header widget) — /mempool-mini
 # One combined, short-cached call so the header widget makes a single request
@@ -854,23 +1173,41 @@ def _parse_mempool_mini(blocks_json, mempool_blocks_json):
         }
     return {"blocks": out_blocks, "next": nxt}
 
+_MEMPOOL_MINI_BASES = [_MEMPOOL_BASE] + [b for b in ("https://mempool.space", "https://mempool.emzy.de") if b != _MEMPOOL_BASE]
+
 def _mempool_mini_get_json(path):
-    req = urllib.request.Request(_MEMPOOL_BASE + path, headers={
-        "User-Agent": "Mozilla/5.0",
-        "Accept": "application/json",
-        "Referer": "https://mempool.space/",
-    })
-    with urllib.request.urlopen(req, context=ssl_ctx, timeout=8) as r:
-        return json.loads(r.read().decode("utf-8", errors="replace"))
+    """v2.12.2: tries each mempool host in turn (same API) so one host being blocked/rate-limited
+    (HTTP 429/403) no longer blanks the header widget."""
+    last = None
+    for base in _MEMPOOL_MINI_BASES:
+        try:
+            req = urllib.request.Request(base + path, headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "application/json",
+                "Referer": base + "/",
+            })
+            with urllib.request.urlopen(req, context=ssl_ctx, timeout=6) as r:
+                return json.loads(r.read().decode("utf-8", errors="replace"))
+        except Exception as e:
+            last = e
+            print(f"[mempool-mini] {base}{path} failed: {e}")
+    raise last
 
 def _mempool_mini_data():
     """Returns (data, stale). Fresh cache -> served as-is; otherwise one
     upstream attempt (serialized so concurrent callers don't stampede);
     on failure the last good copy is returned with stale=True, or None."""
+    global _mempool_mini_last_req
     now = _time.time()
+    _mempool_mini_last_req = now
     with _mempool_mini_lock:
         c = dict(_mempool_mini_cache)
     if c["data"] is not None and now - c["ts"] < _MEMPOOL_MINI_TTL:
+        return c["data"], False
+    # v2.12.3: stale-while-revalidate. A page refresh gets the last good copy instantly (up to 3 min old)
+    # while a background thread refreshes it, instead of waiting on mempool.space.
+    if c["data"] is not None and now - c["ts"] < 180 and not _mempool_mini_fetch_lock.locked():
+        threading.Thread(target=_mempool_mini_bg, daemon=True).start()
         return c["data"], False
     with _mempool_mini_fetch_lock:
         now = _time.time()
@@ -893,6 +1230,1129 @@ def _mempool_mini_data():
         except Exception as e:
             print(f"[mempool-mini] fetch failed: {e}")
             return c["data"], True
+
+_mempool_mini_last_req = 0.0
+def _mempool_mini_bg():
+    try:
+        with _mempool_mini_lock:
+            c = dict(_mempool_mini_cache)
+        if _time.time() - c["ts"] < _MEMPOOL_MINI_TTL:
+            return
+        with _mempool_mini_fetch_lock:
+            blocks = _mempool_mini_get_json("/api/v1/blocks")
+            try:
+                mb = _mempool_mini_get_json("/api/v1/fees/mempool-blocks")
+            except Exception:
+                mb = None
+            data = _parse_mempool_mini(blocks, mb)
+            with _mempool_mini_lock:
+                _mempool_mini_cache["ts"] = _time.time()
+                _mempool_mini_cache["data"] = data
+    except Exception as e:
+        print(f"[mempool-mini] background refresh failed: {e}")
+
+def _mempool_mini_warm_loop():
+    """Warms the cache at proxy start, then keeps it fresh while the dashboard is being used
+    (a request within the last 5 minutes), so a page load never waits on a cold upstream call."""
+    first = True
+    while True:
+        try:
+            if first or _time.time() - _mempool_mini_last_req < 300:
+                _mempool_mini_bg()
+        except Exception:
+            pass
+        first = False
+        _time.sleep(8)
+
+# ═══════════════════════════════════════════════════════════
+#  ESPN SPORTS — favorite teams, header game chips, team / league /
+#  game windows. No API key: ESPN's public site API (the same JSON the
+#  espn.com pages consume). NHL, NFL, MLB, NBA, NCAAF, NCAAB, NCAA Baseball.
+#  Every endpoint tries a list of candidate URLs (ESPN serves some data from
+#  more than one host/path) and keeps a stale-cache fallback: on a live
+#  failure the last good copy is served (header X-Sports-Stale: 1) instead
+#  of an error.
+# ═══════════════════════════════════════════════════════════
+_SPORTS_PATHS = {
+    'nhl': 'hockey/nhl',
+    'nfl': 'football/nfl',
+    'mlb': 'baseball/mlb',
+    'nba': 'basketball/nba',
+    'ncaaf': 'football/college-football',
+    'ncaab': 'basketball/mens-college-basketball',
+    'ncaabaseball': 'baseball/college-baseball',
+}
+# ESPN "groups" id that widens a college scoreboard / team list to all of D-I (FBS / D-I hoops)
+_SPORTS_GROUPS = {'ncaaf': '80', 'ncaab': '50'}
+_SPORTS_SITE = 'https://site.api.espn.com/apis/site/v2/sports'
+_SPORTS_V2 = 'https://site.api.espn.com/apis/v2/sports'
+_SPORTS_WEB = 'https://site.web.api.espn.com/apis'
+_SPORTS_UAS = [
+    "MonitorTheSituation/1.0 (personal dashboard)",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+]
+_SPORTS_TTL = {
+    'scoreboard': 15, 'summary': 20, 'news': 300, 'standings': 600, 'rankings': 900,
+    'schedule': 60, 'teams': 86400, 'team': 300, 'roster': 3600, 'teamstats': 900,
+}
+_sports_cache = {}
+_sports_cache_lock = threading.Lock()
+_SPORTS_ID_RE = re.compile(r'^[0-9A-Za-z_-]{1,24}$')
+_SPORTS_DATES_RE = re.compile(r'^[0-9]{8}(-[0-9]{8})?$')
+
+
+def _sports_cache_get(key, ttl):
+    with _sports_cache_lock:
+        entry = _sports_cache.get(key)
+        if entry and (_time.time() - entry[0]) < ttl:
+            return entry[1]
+    return None
+
+
+def _sports_cache_get_stale(key):
+    with _sports_cache_lock:
+        entry = _sports_cache.get(key)
+        return entry[1] if entry else None
+
+
+def _sports_cache_set(key, body):
+    with _sports_cache_lock:
+        _sports_cache[key] = (_time.time(), body)
+        if len(_sports_cache) > 400:
+            for k, _v in sorted(_sports_cache.items(), key=lambda kv: kv[1][0])[:200]:
+                del _sports_cache[k]
+
+
+def _sports_fetch(kind, urls, ttl, validate=None):
+    """Fetch one ESPN JSON resource. `urls` is tried in order (first valid wins).
+    Returns (body_bytes, stale). Raises only if every URL fails AND nothing is cached."""
+    if isinstance(urls, str):
+        urls = [urls]
+    key = kind + ':' + urls[0]
+    cached = _sports_cache_get(key, ttl)
+    if cached is not None:
+        return cached, False
+    urls = _sports_expand_urls(urls)
+    last_err = None
+    for url in urls:
+        for ua in _SPORTS_UAS:
+            try:
+                req = urllib.request.Request(url, headers={
+                    "User-Agent": ua,
+                    "Accept": "application/json,*/*",
+                    "Accept-Language": "en-US,en;q=0.9",
+                })
+                data, _ct = _fetch_with_deadline(req, ssl_ctx, 10, 14)
+                if not data or len(data) < 2:
+                    raise ValueError("empty ESPN response")
+                obj = json.loads(data.decode('utf-8', 'replace'))
+                if validate and not validate(obj):
+                    raise ValueError("unexpected ESPN payload shape")
+                _sports_cache_set(key, data)
+                _sports_host_ok(url)
+                return data, False
+            except urllib.error.HTTPError as e:
+                last_err = e
+                _sports_host_bad(url, e)
+                if e.code in (403, 429):
+                    continue      # try the next UA
+                break             # 404 etc: next URL
+            except Exception as e:
+                last_err = e
+                _sports_host_bad(url, e)
+                break
+    print(f"[sports] {kind} fetch failed ({last_err}) — trying stale cache", flush=True)
+    stale = _sports_cache_get_stale(key)
+    if stale is not None:
+        return stale, True
+    raise last_err or RuntimeError("sports fetch failed")
+
+
+def _sports_on_team(a, tid, abbr, name):
+    """True if a by-athlete row belongs to the requested team. ESPN's `team=` query param is ignored
+    by this endpoint, so rows are matched on whatever team identity the athlete object carries."""
+    at = (a or {}).get('athlete') or {}
+    t = at.get('teamId')
+    if t is None and isinstance(at.get('team'), dict):
+        t = at['team'].get('id')
+    if t is not None:
+        return str(t) == str(tid)
+    sn = str(at.get('teamShortName') or '').strip().lower()
+    if abbr and sn:
+        return sn == abbr.strip().lower()
+    nm = str(at.get('teamName') or '').strip().lower()
+    if name and nm:
+        n = name.strip().lower()
+        return nm == n or nm in n or n in nm
+    return False
+
+
+def _sports_team_players(path, tid, abbr, name, cat, keep_all=False):
+    """All pages of ESPN's by-athlete stats, filtered down to ONE team. Page 1 tells us how many pages exist,
+    the rest are fetched IN PARALLEL (NFL needs ~10 pages; one after another it outran the browser's timeout).
+    Returns (json_bytes, stale)."""
+    from concurrent.futures import ThreadPoolExecutor
+    base = f"{_SPORTS_WEB}/common/v3/sports/{path}/statistics/byathlete"
+    def one(page):
+        q = f"region=us&lang=en&contentorigin=espn&isqualified=false&page={page}&limit=300" + (f"&category={cat}" if cat else "")
+        body, stale = _sports_fetch('playerstats', [f"{base}?{q}"], _SPORTS_TTL['teamstats'],
+                                    lambda o: isinstance(o, dict) and isinstance(o.get('athletes'), list))
+        return json.loads(body.decode('utf-8', 'replace')), stale
+    first, stale_any = one(1)
+    try:
+        pages = int((first.get('pagination') or {}).get('pages') or 0)
+    except (TypeError, ValueError):
+        pages = 0
+    if not pages and len(first.get('athletes') or []) >= 300:
+        pages = 12
+    pages = min(pages, 20)
+    mine = [a for a in (first.get('athletes') or []) if keep_all or _sports_on_team(a, tid, abbr, name)]
+    if pages > 1:
+        def safe(pg):
+            try:
+                return one(pg)
+            except Exception as e:
+                print(f"[sports] playerstats page {pg} failed: {e}", flush=True)
+                return None
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for res in ex.map(safe, range(2, pages + 1)):
+                if res:
+                    stale_any = stale_any or res[1]
+                    mine.extend(a for a in (res[0].get('athletes') or []) if keep_all or _sports_on_team(a, tid, abbr, name))
+    first['athletes'] = mine
+    return json.dumps(first).encode('utf-8'), stale_any
+
+
+# ESPN serves the same JSON from more than one host. Some networks block or stall one of them, so
+# every URL on site.api.espn.com is also tried on site.web.api.espn.com. A host that failed recently
+# is tried last so a blocked host doesn't add a long wait to every request.
+_SPORTS_HOST_ALTS = [('https://site.api.espn.com/apis/', 'https://site.web.api.espn.com/apis/')]
+_sports_bad_hosts = {}
+
+
+def _sports_host_of(url):
+    m = re.match(r'^(https?://[^/]+)/', url)
+    return m.group(1) if m else url
+
+
+def _sports_host_bad(url, err):
+    _sports_bad_hosts[_sports_host_of(url)] = _time.time()
+    print(f"[sports] {_sports_host_of(url)} failed: {err}", flush=True)
+
+
+def _sports_host_ok(url):
+    _sports_bad_hosts.pop(_sports_host_of(url), None)
+
+
+def _sports_expand_urls(urls):
+    out = list(urls)
+    for u in urls:
+        for a, b in _SPORTS_HOST_ALTS:
+            if u.startswith(a):
+                alt = b + u[len(a):]
+                if alt not in out:
+                    out.append(alt)
+    now = _time.time()
+    # stable sort: URLs on a host that failed in the last 10 minutes go last
+    return sorted(out, key=lambda u: 1 if (now - _sports_bad_hosts.get(_sports_host_of(u), 0)) < 600 else 0)
+
+
+def _sports_find_key(obj, name, depth=0):
+    """True if `name` appears as a dict key anywhere in obj (bounded depth)."""
+    if depth > 6:
+        return False
+    if isinstance(obj, dict):
+        if name in obj:
+            return True
+        return any(_sports_find_key(v, name, depth + 1) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_sports_find_key(v, name, depth + 1) for v in obj[:5])
+    return False
+
+
+
+# ── ESPN stats PAGE scraper (v2.11.5) ──────────────────────────────────────────────────────────
+# espn.com's team stats pages (…/team/stats/_/name/nyr and …/type/goalie/name/nyr) are server-rendered
+# HTML tables. ESPN draws each table as TWO <table>s side by side (a one-column names table + the stats
+# table), so we read every <table>, pair a one-column table with the multi-column one after it, and hand
+# the frontend plain {title, heads, rows}. The by-athlete JSON feed is the fallback if this fails.
+class _EspnTblParser(_HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tables, self._t, self._row, self._cell = [], None, None, None
+        self._title, self._in_title, self._title_depth, self._div_stack = '', False, 0, []
+        self._in_thead = False
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs); cls = (a.get('class') or '')
+        if tag == 'div':
+            is_title = 'Table__Title' in cls
+            self._div_stack.append(is_title)
+            if is_title:
+                self._in_title, self._title = True, ''
+        elif tag == 'table':
+            self._t = {'title': self._title.strip(), 'head': [], 'rows': []}
+        elif tag == 'thead':
+            self._in_thead = True
+        elif tag == 'tr' and self._t is not None:
+            self._row = []
+        elif tag in ('td', 'th') and self._row is not None:
+            self._cell = []
+    def handle_endtag(self, tag):
+        if tag == 'div':
+            if self._div_stack and self._div_stack.pop():
+                self._in_title = False
+        elif tag in ('td', 'th') and self._cell is not None and self._row is not None:
+            self._row.append(re.sub(r'\s+', ' ', ' '.join(self._cell)).strip())
+            self._cell = None
+        elif tag == 'tr' and self._row is not None and self._t is not None:
+            if self._row:
+                (self._t['head'] if self._in_thead else self._t['rows']).append(self._row)
+            self._row = None
+        elif tag == 'thead':
+            self._in_thead = False
+        elif tag == 'table' and self._t is not None:
+            self.tables.append(self._t); self._t = None
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell.append(data)
+        elif self._in_title:
+            self._title += data
+
+
+def _espn_pair_tables(tables):
+    """[{'title','head','rows'}…] → [{'title','heads','rows'}…] with the names table merged into its stats table."""
+    out, i = [], 0
+    while i < len(tables):
+        t = tables[i]
+        nrows = len(t['rows'])
+        one_col = nrows > 0 and all(len(r) == 1 for r in t['rows'])
+        nxt = tables[i + 1] if i + 1 < len(tables) else None
+        if one_col and nxt and len(nxt['rows']) == nrows and nrows and len(nxt['rows'][0]) > 1:
+            h1 = (t['head'][-1] if t['head'] else ['NAME'])[:1]
+            h2 = nxt['head'][-1] if nxt['head'] else []
+            rows = [a + b for a, b in zip(t['rows'], nxt['rows'])]
+            out.append({'title': t['title'] or nxt['title'], 'heads': h1 + h2, 'rows': rows})
+            i += 2
+            continue
+        if nrows and len(t['rows'][0]) > 1:
+            out.append({'title': t['title'], 'heads': (t['head'][-1] if t['head'] else []), 'rows': t['rows']})
+        i += 1
+    # keep only well-formed tables (every row as wide as the header)
+    good = []
+    for t in out:
+        w = len(t['heads'])
+        if w >= 3:
+            t['rows'] = [r for r in t['rows'] if len(r) == w]
+            if t['rows']:
+                good.append(t)
+    return good
+
+
+_SPORTS_PAGE_SPORT = {'nhl': 'nhl', 'nfl': 'nfl', 'mlb': 'mlb', 'nba': 'nba',
+                      'ncaaf': 'college-football', 'ncaab': 'mens-college-basketball', 'ncaabaseball': 'college-baseball'}
+_ESPN_PAGE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+
+
+def _sports_statspage(lg, tid, abbr, view):
+    """Scrape espn.com's team stats page → (json_bytes, stale). Raises if nothing usable and nothing cached."""
+    seg = _SPORTS_PAGE_SPORT[lg]
+    who = (f"/id/{tid}" if lg.startswith('ncaa') else f"/name/{abbr.lower()}")
+    typ = '/type/goalie' if (view == 'goalie' and lg == 'nhl') else ''
+    url = f"https://www.espn.com/{seg}/team/stats/_/{typ.strip('/') + '/' if typ else ''}{who.strip('/')}"
+    key = 'statspage:' + url
+    cached = _sports_cache_get(key, _SPORTS_TTL['teamstats'])
+    if cached is not None:
+        return cached, False
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": _ESPN_PAGE_UA, "Accept": "text/html,*/*",
+                                                   "Accept-Language": "en-US,en;q=0.9"})
+        data, _ct = _fetch_with_deadline(req, ssl_ctx, 10, 15)
+        if not data or len(data) < 3000:
+            raise ValueError("ESPN stats page came back empty")
+        p = _EspnTblParser()
+        p.feed(data.decode('utf-8', 'replace'))
+        tables = _espn_pair_tables(p.tables)
+        if not tables:
+            raise ValueError("no stats tables found on the ESPN page")
+        body = json.dumps({'tables': tables, 'source': url}).encode('utf-8')
+        _sports_cache_set(key, body)
+        return body, False
+    except Exception as e:
+        print(f"[sports] statspage failed ({e}) — trying stale cache", flush=True)
+        stale = _sports_cache_get_stale(key)
+        if stale is not None:
+            return stale, True
+        raise
+
+
+def _sports_core_odds(path, eid):
+    """ESPN's core odds feed — has the line (moneyline / puck line / total) for games whose summary + scoreboard
+    carry none (typical for NHL days ahead). Returns a list of odds dicts (possibly empty)."""
+    lgname = path.split('/')[-1]
+    base = f"https://sports.core.api.espn.com/v2/sports/{path.split('/')[0]}/leagues/{lgname}/events/{eid}/competitions/{eid}/odds?lang=en&region=us"
+    try:
+        body, _stale = _sports_fetch('odds', base, 300, lambda o: isinstance(o, dict) and isinstance(o.get('items'), list))
+        items = json.loads(body.decode('utf-8', 'replace')).get('items') or []
+        out = []
+        for it in items[:4]:
+            if isinstance(it, dict) and set(it.keys()) <= {'$ref'} and it.get('$ref'):
+                ref = it['$ref'].replace('http://', 'https://')
+                try:
+                    b2, _s = _sports_fetch('odds', ref, 300, lambda o: isinstance(o, dict))
+                    it = json.loads(b2.decode('utf-8', 'replace'))
+                except Exception as e2:
+                    print(f"[sports] core odds ref failed: {e2}", flush=True)
+                    continue
+            out.append(it)
+        print(f"[sports] ESPN core odds for {eid}: {len(items)} item(s), {sum(1 for o in out if _odds_usable(o))} usable", flush=True)
+        return out
+    except Exception as e:
+        print(f"[sports] core odds unavailable for {eid}: {e}", flush=True)
+        return []
+
+
+def _odds_usable(o):
+    """True when an ESPN odds entry carries an actual number (some future-game entries are provider-only shells)."""
+    if not isinstance(o, dict):
+        return False
+    if o.get('details') or o.get('overUnder') not in (None, '') or o.get('spread') not in (None, '', 0):
+        return True
+    for k in ('awayTeamOdds', 'homeTeamOdds'):
+        if isinstance(o.get(k), dict) and o[k].get('moneyLine') is not None:
+            return True
+    ml = o.get('moneyline')
+    return isinstance(ml, dict) and bool(ml.get('home') or ml.get('away'))
+
+
+def _sports_summary_with_odds(body, path, eid):
+    """If the game summary has no usable odds, graft the core-API odds onto it as `pickcenter`."""
+    try:
+        obj = json.loads(body.decode('utf-8', 'replace'))
+        have = obj.get('pickcenter') or obj.get('odds')
+        if not have:
+            comp = ((obj.get('header') or {}).get('competitions') or [{}])[0]
+            have = comp.get('odds')
+        if have and any(_odds_usable(o) for o in (have if isinstance(have, list) else [have])):
+            return body
+        items = _sports_core_odds(path, eid)
+        if not items:
+            return body
+        obj['pickcenter'] = items
+        return json.dumps(obj).encode('utf-8')
+    except Exception as e:
+        print(f"[sports] odds graft failed: {e}", flush=True)
+        return body
+
+
+def _sports_statsdiag(lg, tid, abbr):
+    """/sports-statsdiag?league=nhl&id=13&abbr=nyr — probes ESPN from THIS machine: the stats page (status, size,
+    tables found) and which by-athlete `category` values ESPN accepts. Read-only, nothing cached."""
+    path = _SPORTS_PATHS[lg]
+    out = {'page': {}, 'byathlete': {}}
+    def probe(url, ua, html=False):
+        t0 = _time.time()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept": ("text/html,application/xhtml+xml,*/*;q=0.8" if html else "application/json,*/*"),
+                                                       "Accept-Language": "en-US,en;q=0.9", "Upgrade-Insecure-Requests": "1" if html else "0"})
+            with urllib.request.urlopen(req, timeout=10, context=ssl_ctx) as r:
+                data = r.read(2_000_000)
+                return {'status': r.status, 'bytes': len(data), 'seconds': round(_time.time() - t0, 2),
+                        'encoding': r.headers.get('Content-Encoding'), 'head': data[:200].decode('utf-8', 'replace')}, data
+        except urllib.error.HTTPError as e:
+            body = b''
+            try: body = e.read(300)
+            except Exception: pass
+            return {'status': e.code, 'seconds': round(_time.time() - t0, 2), 'body': body.decode('utf-8', 'replace')}, b''
+        except Exception as e:
+            return {'error': str(e), 'seconds': round(_time.time() - t0, 2)}, b''
+    seg = _SPORTS_PAGE_SPORT[lg]
+    page = f"https://www.espn.com/{seg}/team/stats/_/" + (f"id/{tid}" if lg.startswith('ncaa') else f"name/{abbr.lower()}")
+    for label, ua in (('safari', _ESPN_PAGE_UA), ('chrome', _SPORTS_UAS[1])):
+        info, data = probe(page, ua, html=True)
+        if data:
+            p = _EspnTblParser(); p.feed(data.decode('utf-8', 'replace'))
+            info['tables'] = [{'title': t['title'], 'heads': t['heads'][:6], 'rows': len(t['rows'])} for t in _espn_pair_tables(p.tables)]
+        out['page'][label] = info
+    base = f"{_SPORTS_WEB}/common/v3/sports/{path}/statistics/byathlete?region=us&lang=en&contentorigin=espn&isqualified=false&page=1&limit=3"
+    for cat in ('', 'general', 'skating', 'skaters', 'goaltending', 'goalies', 'goalie', 'offensive', 'scoring', 'defensive', 'penalties'):
+        info, data = probe(base + ('&category=' + cat if cat else ''), _SPORTS_UAS[1])
+        if data:
+            try:
+                o = json.loads(data.decode('utf-8', 'replace'))
+                info['categories'] = [{'name': c.get('name'), 'names': (c.get('names') or [])[:30]} for c in (o.get('categories') or [])]
+                info['sample_athlete_cats'] = [c.get('name') for c in ((o.get('athletes') or [{}])[0].get('categories') or [])]
+                info.pop('head', None)
+            except Exception:
+                pass
+        out['byathlete'][cat or '(none)'] = info
+    return json.dumps(out, indent=2).encode('utf-8')
+
+
+# ── second odds source (v2.11.6): ESPN has no NHL line days ahead; Action Network's public scoreboard does ──
+_ODDS_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+_AN_LEAGUE = {'nhl': 'nhl', 'nfl': 'nfl', 'mlb': 'mlb', 'nba': 'nba', 'ncaaf': 'ncaaf', 'ncaab': 'ncaab'}
+
+
+def _odds_num(v):
+    try:
+        return float(str(v).replace('o', '').replace('u', '').replace('+', ''))
+    except (TypeError, ValueError):
+        return None
+
+
+def _odds_pick_book(markets):
+    """markets = {bookId: {'event': {'moneyline': [...], 'spread': [...], 'total': [...]}}} → the first book with a moneyline."""
+    if not isinstance(markets, dict):
+        return None, None
+    order = [k for k in ('15', '30', '75', '79', '68') if k in markets] + [k for k in markets if k not in ('15', '30', '75', '79', '68')]
+    for k in order:
+        ev = (markets.get(k) or {}).get('event') or {}
+        if ev.get('moneyline') or ev.get('total'):
+            return k, ev
+    return None, None
+
+
+def _odds_parse_actionnetwork(obj, away_ab, home_ab, away_nm, home_nm):
+    def norm(x):
+        return re.sub(r'[^a-z]', '', (x or '').lower())
+    want = {norm(away_ab), norm(home_ab)} - {''}
+    wn = {norm((away_nm or '').split()[-1] if away_nm else ''), norm((home_nm or '').split()[-1] if home_nm else '')} - {''}
+    for g in (obj.get('games') or []):
+        teams = g.get('teams') or []
+        keys = set()
+        for t in teams:
+            keys |= {norm(t.get('abbr')), norm(t.get('short_name')), norm((t.get('full_name') or '').split()[-1] if t.get('full_name') else ''),
+                     norm(t.get('display_name'))}
+        if not ((want and want <= keys) or (wn and wn <= keys)):
+            continue
+        aid, hid = g.get('away_team_id'), g.get('home_team_id')
+        book, ev = _odds_pick_book(g.get('markets'))
+        if not ev:
+            continue
+        out = {'provider': 'Consensus', 'awayML': None, 'homeML': None, 'total': None, 'spread': None, 'spreadTeam': None}
+        for m in ev.get('moneyline') or []:
+            side = m.get('side')
+            tid = m.get('team_id')
+            if side == 'away' or (tid is not None and tid == aid):
+                out['awayML'] = _odds_num(m.get('odds'))
+            elif side == 'home' or (tid is not None and tid == hid):
+                out['homeML'] = _odds_num(m.get('odds'))
+        for m in ev.get('total') or []:
+            if m.get('side') == 'over' and m.get('value') is not None:
+                out['total'] = m.get('value')
+        for m in ev.get('spread') or []:
+            v = _odds_num(m.get('value'))
+            if v is not None and (out['spread'] is None or v < 0):
+                out['spread'] = v
+                out['spreadTeam'] = m.get('side') or ('away' if m.get('team_id') == aid else 'home')
+        for k in ('awayML', 'homeML'):
+            if out[k] is not None:
+                out[k] = int(out[k])
+        if out['awayML'] is None and out['homeML'] is None and out['total'] is None:
+            continue
+        return out
+    return None
+
+
+def _odds_get_json(url, label, headers=None, diag=None):
+    """GET + JSON-decode one odds URL with caching (5 min) and a stale fallback. Logs the HTTP status on failure."""
+    key = 'odds:' + url
+    cached = _sports_cache_get(key, 300)
+    if cached is not None:
+        try:
+            return json.loads(cached.decode('utf-8'))
+        except Exception:
+            pass
+    hdr = {"User-Agent": _ODDS_UA, "Accept": "application/json, text/plain, */*", "Accept-Language": "en-US,en;q=0.9"}
+    hdr.update(headers or {})
+    try:
+        req = urllib.request.Request(url, headers=hdr)
+        raw, _ct = _fetch_with_deadline(req, ssl_ctx, 10, 14)
+        obj = json.loads(raw.decode('utf-8', 'replace'))
+        _sports_cache_set(key, raw)
+        if diag is not None:
+            diag.update({'url': url, 'status': 200, 'bytes': len(raw)})
+        return obj
+    except urllib.error.HTTPError as e:
+        print(f"[sports] {label} odds: HTTP {e.code} for {url.split('?')[0]}", flush=True)
+        if diag is not None:
+            diag.update({'url': url, 'status': e.code})
+    except Exception as e:
+        print(f"[sports] {label} odds failed: {e}", flush=True)
+        if diag is not None:
+            diag.update({'url': url, 'error': str(e)})
+    stale = _sports_cache_get_stale(key)
+    try:
+        return json.loads(stale.decode('utf-8')) if stale else None
+    except Exception:
+        return None
+
+
+_AN_BOOKS = "15,30,76,75,123,69,68,972,71,247,79"
+
+
+def _odds_actionnetwork(lg, away_ab, home_ab, away_nm, home_nm, dates, diag=None):
+    an = _AN_LEAGUE.get(lg)
+    if not an:
+        return None
+    d = f"&date={dates}" if dates else ""
+    # the website's own API moved from /web/v1 to /web/v2 (the old URL now answers 404); try both, v2 first
+    urls = [f"https://api.actionnetwork.com/web/v2/scoreboard/{an}?bookIds={_AN_BOOKS}&periods=event{d}",
+            f"https://api.actionnetwork.com/web/v2/scoreboard/publicbetting/{an}?bookIds={_AN_BOOKS}{d}",
+            f"https://api.actionnetwork.com/web/v1/scoreboard/{an}?bookIds={_AN_BOOKS}&period=game{d}"]
+    hdrs = {"Origin": "https://www.actionnetwork.com", "Referer": "https://www.actionnetwork.com/"}
+    for u in urls:
+        dg = {}
+        obj = _odds_get_json(u, 'actionnetwork', hdrs, dg)
+        if isinstance(obj, dict):
+            gs = obj.get('games') or []
+            if diag is not None:
+                diag.update(dg); diag['events'] = len(gs)
+                diag['sample'] = [' @ '.join((t.get('full_name') or t.get('display_name') or '?') for t in (g.get('teams') or [])[:2]) for g in gs[:3]]
+            res = _odds_parse_actionnetwork(obj, away_ab, home_ab, away_nm, home_nm)
+            if res:
+                return res
+            if gs:
+                break          # endpoint works but the game has no line there — other variants return the same games
+        elif diag is not None:
+            diag.update(dg)
+    return None
+
+
+_FD_PAGE = {'nhl': ['nhl'], 'nfl': ['nfl'], 'nba': ['nba'], 'mlb': ['mlb'], 'ncaaf': ['ncaaf', 'college-football'], 'ncaab': ['ncaab', 'college-basketball']}
+_FD_HOSTS = ['sbapi.nj.sportsbook.fanduel.com', 'sbapi.ny.sportsbook.fanduel.com']
+
+
+def _odds_parse_fanduel(obj, away_nm, home_nm):
+    """FanDuel content-managed-page JSON: attachments.events{id:{name:'Away @ Home'}}, attachments.markets{id:{eventId,marketName,runners[]}}."""
+    def norm(x):
+        return re.sub(r'[^a-z]', '', (x or '').lower())
+    def last(n):
+        return norm((n or '').split()[-1]) if n else ''
+    la, lh = last(away_nm), last(home_nm)
+    att = (obj or {}).get('attachments') if isinstance(obj, dict) else None
+    if not la or not lh or not isinstance(att, dict):
+        return None
+    events, markets = att.get('events') or {}, att.get('markets') or {}
+    SPREAD = ('puck line', 'run line', 'spread', 'point spread')
+    TOTAL = ('total', 'total goals', 'total points', 'total runs', 'game total')
+    def american(r):
+        v = (((r.get('winRunnerOdds') or {}).get('americanDisplayOdds') or {}).get('americanOdds'))
+        v = _odds_num(str(v).replace('\u2212', '-').replace('EVEN', '+100')) if v not in (None, '') else None
+        return int(v) if v is not None and abs(v) >= 100 else None
+    for eid, ev in events.items():
+        name = ev.get('name') or ''
+        if '@' not in name:
+            continue
+        a, h = [x.strip() for x in name.split('@', 1)]
+        if not (norm(a).endswith(la) and norm(h).endswith(lh)):
+            continue
+        out = {'provider': 'FanDuel', 'awayML': None, 'homeML': None, 'total': None, 'spread': None, 'spreadTeam': None}
+        for m in markets.values():
+            if str(m.get('eventId')) != str(ev.get('eventId', eid)):
+                continue
+            mn = (m.get('marketName') or '').strip().lower()
+            runners = [r for r in (m.get('runners') or []) if (r.get('runnerStatus') or 'ACTIVE') == 'ACTIVE']
+            if mn == 'moneyline':
+                for r in runners:
+                    rn, v = norm(r.get('runnerName')), american(r)
+                    if v is None:
+                        continue
+                    if rn.endswith(la):
+                        out['awayML'] = v
+                    elif rn.endswith(lh):
+                        out['homeML'] = v
+            elif mn in SPREAD:
+                for r in runners:
+                    hc, rn = _odds_num(r.get('handicap')), norm(r.get('runnerName'))
+                    if hc is not None and hc < 0 and out['spread'] is None:
+                        out['spread'] = hc
+                        out['spreadTeam'] = 'away' if rn.endswith(la) else ('home' if rn.endswith(lh) else None)
+            elif mn in TOTAL:
+                for r in runners:
+                    if 'over' in (r.get('runnerName') or '').lower() and out['total'] is None:
+                        out['total'] = _odds_num(r.get('handicap'))
+        if out['awayML'] is None and out['homeML'] is None and out['total'] is None:
+            continue
+        return out
+    return None
+
+
+def _odds_fanduel(lg, away_nm, home_nm, diag=None):
+    for page in _FD_PAGE.get(lg, []):
+        for host in _FD_HOSTS:
+            u = (f"https://{host}/api/content-managed-page?page=CUSTOM&customPageId={page}&pbHorizontal=false"
+                 f"&_ak=Fh2wWy7jwFRPyZdV&timezone=America%2FNew_York")
+            dg = {}
+            obj = _odds_get_json(u, 'fanduel', {"Origin": "https://sportsbook.fanduel.com", "Referer": "https://sportsbook.fanduel.com/"}, dg)
+            if isinstance(obj, dict):
+                evs = ((obj.get('attachments') or {}).get('events') or {})
+                if diag is not None:
+                    diag.update(dg); diag['events'] = len(evs); diag['sample'] = [(e.get('name') or '?') for e in list(evs.values())[:3]]
+                try:
+                    res = _odds_parse_fanduel(obj, away_nm, home_nm)
+                except Exception as e:
+                    print(f"[sports] fanduel parse failed: {e}", flush=True)
+                    res = None
+                if res:
+                    return res
+                if evs:
+                    return None      # feed answered with games but not this one — no line posted yet
+            elif diag is not None:
+                diag.update(dg)
+    return None
+
+
+def _sports_odds(lg, away_ab, home_ab, away_nm, home_nm, dates, diag=None):
+    """Ask every source at once (so one slow site can't stack up 14 s waits) and use the first hit in priority order."""
+    if lg not in _AN_LEAGUE:
+        return {'none': True}
+    srcs = [('actionnetwork', lambda dg: _odds_actionnetwork(lg, away_ab, home_ab, away_nm, home_nm, dates, dg)),
+            ('fanduel', lambda dg: _odds_fanduel(lg, away_nm, home_nm, dg)),
+            ('draftkings', lambda dg: _odds_draftkings(lg, away_nm, home_nm)),
+            ('bovada', lambda dg: _odds_bovada(lg, away_ab, home_ab, away_nm, home_nm, dg))]
+    box, diags = {}, {n: {} for n, _ in srcs}
+    def work(n, fn):
+        try:
+            box[n] = fn(diags[n])
+        except Exception as e:
+            print(f"[sports] odds {n} crashed: {e}", flush=True)
+            box[n] = None
+    ths = [threading.Thread(target=work, args=(n, fn), daemon=True) for n, fn in srcs]
+    for t in ths:
+        t.start()
+    t_end = _time.time() + 20
+    for t in ths:
+        t.join(max(0.1, t_end - _time.time()))
+    res = None
+    for n, _ in srcs:
+        r = box.get(n)
+        print(f"[sports] odds {away_ab}@{home_ab}: {n} {'hit' if r else 'no line'}", flush=True)
+        if r and not res:
+            res = r
+        if diag is not None:
+            diags[n]['hit'] = bool(r)
+            diag[n] = diags[n]
+    return res or {'none': True}
+
+
+_DK_LEAGUE = {'nhl': '42133', 'nfl': '88808', 'nba': '42648', 'mlb': '84240', 'ncaaf': '87637', 'ncaab': '92483'}
+
+
+def _odds_parse_draftkings(obj, away_nm, home_nm):
+    """DraftKings sportscontent JSON: events[participants], markets[eventId], selections[marketId]."""
+    def norm(x):
+        return re.sub(r'[^a-z]', '', (x or '').lower())
+    def num(v):
+        return _odds_num(str(v).replace('\u2212', '-').replace('EVEN', '+100')) if v not in (None, '') else None
+    la = norm((away_nm or '').split()[-1]) if away_nm else ''
+    lh = norm((home_nm or '').split()[-1]) if home_nm else ''
+    if not (la and lh) or not isinstance(obj, dict):
+        return None
+    for ev in obj.get('events') or []:
+        parts = ev.get('participants') or []
+        h = next((x for x in parts if (x.get('venueRole') or '').lower() == 'home'), None)
+        a = next((x for x in parts if (x.get('venueRole') or '').lower() == 'away'), None)
+        if not (h and a and norm(a.get('name')).endswith(la) and norm(h.get('name')).endswith(lh)):
+            continue
+        out = {'provider': 'DraftKings', 'awayML': None, 'homeML': None, 'total': None, 'spread': None, 'spreadTeam': None}
+        mk = {m.get('id'): (m.get('name') or (m.get('marketType') or {}).get('name') or '').lower()
+              for m in obj.get('markets') or [] if str(m.get('eventId')) == str(ev.get('id'))}
+        for s in obj.get('selections') or []:
+            mname = mk.get(s.get('marketId'))
+            if mname is None:
+                continue
+            side = (s.get('outcomeType') or s.get('label') or '').lower()
+            am = num((s.get('displayOdds') or {}).get('american'))
+            if mname in ('moneyline', 'money line') and side in ('home', 'away') and am is not None:
+                out[side + 'ML'] = int(am)
+            elif mname in ('puck line', 'spread', 'run line', 'point spread') and side in ('home', 'away'):
+                pt = num(s.get('points'))
+                if pt is not None and pt < 0 and out['spread'] is None:
+                    out['spread'], out['spreadTeam'] = pt, side
+            elif mname == 'total' and side == 'over' and out['total'] is None:
+                out['total'] = num(s.get('points'))
+        if out['awayML'] is None and out['homeML'] is None and out['total'] is None:
+            continue
+        return out
+    return None
+
+
+def _odds_draftkings(lg, away_nm, home_nm):
+    lid = _DK_LEAGUE.get(lg)
+    if not lid:
+        return None
+    url = f"https://sportsbook-nash.draftkings.com/api/sportscontent/dkusnj/v1/leagues/{lid}"
+    key = 'odds:' + url
+    cached = _sports_cache_get(key, 300)
+    obj = None
+    if cached is not None:
+        obj = json.loads(cached.decode('utf-8'))
+    else:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _ODDS_UA, "Accept": "application/json",
+                                                       "Origin": "https://sportsbook.draftkings.com", "Referer": "https://sportsbook.draftkings.com/"})
+            raw, _ct = _fetch_with_deadline(req, ssl_ctx, 10, 14)
+            obj = json.loads(raw.decode('utf-8', 'replace'))
+            _sports_cache_set(key, raw)
+        except Exception as e:
+            print(f"[sports] draftkings odds failed: {e}", flush=True)
+            stale = _sports_cache_get_stale(key)
+            obj = json.loads(stale.decode('utf-8')) if stale else None
+    try:
+        return _odds_parse_draftkings(obj, away_nm, home_nm)
+    except Exception as e:
+        print(f"[sports] draftkings parse failed: {e}", flush=True)
+        return None
+
+
+_BOVADA_PATH = {'nhl': 'hockey/nhl', 'nfl': 'football/nfl', 'nba': 'basketball/nba', 'mlb': 'baseball/mlb',
+                'ncaaf': 'football/college-football', 'ncaab': 'basketball/college-basketball'}
+
+
+def _odds_parse_bovada(data, away_ab, home_ab, away_nm, home_nm):
+    """Bovada's public coupon JSON: [{events:[{competitors:[{name,home}], displayGroups:[{markets:[...]}]}]}]."""
+    def norm(x):
+        return re.sub(r'[^a-z]', '', (x or '').lower())
+    def last(n):
+        return norm((n or '').split()[-1]) if n else ''
+    wa, wh = norm(away_nm), norm(home_nm)
+    la, lh = last(away_nm), last(home_nm)
+    for grp in (data if isinstance(data, list) else []):
+        for ev in (grp.get('events') or []):
+            comps = ev.get('competitors') or []
+            home = next((c for c in comps if c.get('home')), None)
+            away = next((c for c in comps if not c.get('home')), None)
+            if not home or not away:
+                continue
+            hn, an = norm(home.get('name')), norm(away.get('name'))
+            if not ((wa and wh and an == wa and hn == wh) or (la and lh and an.endswith(la) and hn.endswith(lh))):
+                continue
+            out = {'provider': 'Bovada', 'awayML': None, 'homeML': None, 'total': None, 'spread': None, 'spreadTeam': None}
+            for dg in (ev.get('displayGroups') or []):
+                for m in (dg.get('markets') or []):
+                    per = m.get('period') or {}
+                    if per.get('main') is False or (per.get('abbreviation') not in (None, 'G', 'M')):
+                        continue
+                    desc = (m.get('description') or '').lower()
+                    for o in (m.get('outcomes') or []):
+                        pr = o.get('price') or {}
+                        typ = (o.get('type') or '').upper()
+                        if desc == 'moneyline' and typ in ('A', 'H'):
+                            v = _odds_num(str(pr.get('american', '')).replace('EVEN', '+100'))
+                            if v is not None:
+                                out['awayML' if typ == 'A' else 'homeML'] = int(v)
+                        elif desc in ('puck line', 'point spread', 'runline', 'run line', 'spread') and typ in ('A', 'H'):
+                            v = _odds_num(pr.get('handicap'))
+                            if v is not None and v < 0 and out['spread'] is None:
+                                out['spread'] = v
+                                out['spreadTeam'] = 'away' if typ == 'A' else 'home'
+                        elif desc == 'total' and typ == 'O' and out['total'] is None:
+                            v = _odds_num(pr.get('handicap'))
+                            if v is not None:
+                                out['total'] = v
+            if out['awayML'] is None and out['homeML'] is None and out['total'] is None:
+                continue
+            return out
+    return None
+
+
+def _odds_bovada(lg, away_ab, home_ab, away_nm, home_nm, diag=None):
+    path = _BOVADA_PATH.get(lg)
+    if not path:
+        return None
+    url = f"https://www.bovada.lv/services/sports/event/coupon/events/A/description/{path}?marketFilterId=def&preMatchOnly=true&lang=en"
+    key = 'odds:' + url
+    cached = _sports_cache_get(key, 300)
+    data = None
+    if cached is not None:
+        data = json.loads(cached.decode('utf-8'))
+    else:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _ODDS_UA, "Accept": "application/json", "Referer": "https://www.bovada.lv/"})
+            raw, _ct = _fetch_with_deadline(req, ssl_ctx, 10, 14)
+            data = json.loads(raw.decode('utf-8', 'replace'))
+            _sports_cache_set(key, raw)
+        except Exception as e:
+            print(f"[sports] bovada odds failed: {e}", flush=True)
+            stale = _sports_cache_get_stale(key)
+            data = json.loads(stale.decode('utf-8')) if stale else None
+    try:
+        evs = [ev for grp in (data if isinstance(data, list) else []) for ev in (grp.get('events') or [])]
+        print(f"[sports] bovada: {type(data).__name__}, {len(evs)} event(s) in feed" + (f", e.g. {evs[0].get('description')!r}" if evs else ''), flush=True)
+        if diag is not None:
+            diag.update({'events': len(evs), 'sample': [e.get('description') for e in evs[:3]]})
+        return _odds_parse_bovada(data, away_ab, home_ab, away_nm, home_nm)
+    except Exception as e:
+        print(f"[sports] bovada parse failed: {e}", flush=True)
+        return None
+
+
+# ═══════════════════════════════════════════════════════════
+#  COLLEGE BASEBALL — NCAA stats + official NCAA rank (ESPN has no college-baseball stats)
+#  Source: ncaa-api.henrygd.me (public wrapper of ncaa.com; limited to 5 requests/second -> everything is throttled + cached)
+# ═══════════════════════════════════════════════════════════
+_NCAA_API = "https://ncaa-api.henrygd.me"
+_ncaa_http_lock = threading.Lock()
+_ncaa_last = [0.0]
+_ncaa_cache = {}
+_ncaa_cache_lock = threading.Lock()
+
+def _ncaa_get(path, ttl=3600):
+    now = _time.time()
+    with _ncaa_cache_lock:
+        c = _ncaa_cache.get(path)
+    if c and now - c[0] < ttl:
+        return c[1]
+    with _ncaa_http_lock:                       # throttle: <= ~4 requests / second across all threads
+        wait = 0.26 - (_time.time() - _ncaa_last[0])
+        if wait > 0:
+            _time.sleep(wait)
+        _ncaa_last[0] = _time.time()
+        try:
+            req = urllib.request.Request(_NCAA_API + path, headers={"User-Agent": _SPORTS_UAS[1], "Accept": "application/json"})
+            with urllib.request.urlopen(req, context=ssl_ctx, timeout=15) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+        except Exception as e:
+            if c:
+                return c[1]                     # stale beats nothing
+            raise
+    with _ncaa_cache_lock:
+        _ncaa_cache[path] = (_time.time(), data)
+    return data
+
+_ncaa_page_style = [None]
+def _ncaa_page(path, pg, ttl=21600):
+    """Page 1 is the bare path. For later pages the API's URL style is detected once (p2 / 2 / ?page=2) by checking
+    that the reply says it is that page; returns the parsed JSON or None."""
+    if pg <= 1:
+        return _ncaa_get(path, ttl)
+    styles = {"p": lambda: f"{path}/p{pg}", "n": lambda: f"{path}/{pg}", "q": lambda: f"{path}?page={pg}"}
+    order = [_ncaa_page_style[0]] if _ncaa_page_style[0] else ["p", "n", "q"]
+    for k in order:
+        try:
+            d = _ncaa_get(styles[k](), ttl)
+        except Exception:
+            continue
+        try:
+            if isinstance(d, dict) and int(d.get("page") or 0) == pg and d.get("data"):
+                _ncaa_page_style[0] = k
+                return d
+        except Exception:
+            pass
+    return None
+
+def _ncaa_group(cols, title):
+    cs = set(cols)
+    if "IP" in cs or "ERA" in cs:
+        return "pitching"
+    if cs & {"PO", "FPCT", "TC", "DP"} and not cs & {"AB", "BA"}:
+        return "fielding"
+    if cs & {"AB", "BA", "OBP", "SLG"}:
+        return "batting"
+    if re.search(r"earned run|era\b|innings|saves|whip|strikeouts per|hit batters|wild pitch|shutout|complete game|win-loss|winning pct|wins", title, re.I):
+        return "pitching"
+    if re.search(r"fielding|double play|putout|errors", title, re.I):
+        return "fielding"
+    return "batting"
+
+_ncaa_stats = {"full": False, "individual": None, "team": None, "building": False, "progress": 0, "ts": 0.0, "err": ""}
+_NCAA_IDS = {"individual": range(190, 262), "team": range(200, 282)}
+
+def _ncaa_build_stats():
+    """Probes the NCAA stat ids once (page 1 each, keeps the top 25 rows) and caches the whole result for 6 hours."""
+    st = _ncaa_stats
+    try:
+        for kind, ids in _NCAA_IDS.items():
+            cats = []
+            for sid in ids:
+                st["progress"] += 1
+                try:
+                    d = _ncaa_get(f"/stats/baseball/d1/current/{kind}/{sid}", 21600)
+                except Exception:
+                    continue
+                rows = d.get("data") if isinstance(d, dict) else None
+                if not rows or not isinstance(rows, list) or not isinstance(rows[0], dict):
+                    continue
+                cols = [k for k in rows[0].keys()]
+                title = str(d.get("title") or "")
+                cats.append({"id": sid, "title": title, "group": _ncaa_group(cols, title), "cols": cols,
+                             "rows": list(rows), "pages": d.get("pages"), "updated": d.get("updated")})
+            st[kind] = cats
+        st["ts"] = _time.time()
+        st["err"] = ""
+        # phase 2: remaining pages of every stat (team windows need every qualifying player / team, not just the top 25)
+        st["full"] = False
+        for kind in ("individual", "team"):
+            for c in st[kind]:
+                pages = min(int(c.get("pages") or 1), 12)
+                for pg in range(2, pages + 1):
+                    d = _ncaa_page(f"/stats/baseball/d1/current/{kind}/{c['id']}", pg)
+                    if not d:
+                        break
+                    c["rows"].extend(d.get("data") or [])
+        st["full"] = True
+        try:
+            with open(_NCAA_DISK, "w", encoding="utf-8") as f:
+                json.dump({"ts": _time.time(), "individual": st["individual"], "team": st["team"]}, f)
+        except Exception as e:
+            print(f"[ncaa] could not save cache: {e}")
+    except Exception as e:
+        st["err"] = str(e)[:200]
+    finally:
+        st["building"] = False
+
+_NCAA_DISK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ncaa_baseball_cache.json")
+
+def _ncaa_load_disk():
+    """A proxy restart reuses the saved NCAA lists (up to 24h old) instead of re-downloading for a minute or two."""
+    try:
+        with open(_NCAA_DISK, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if _time.time() - float(d.get("ts", 0)) < 86400 and d.get("individual") and d.get("team"):
+            _ncaa_stats.update(individual=d["individual"], team=d["team"], ts=float(d["ts"]), full=True)
+            return True
+    except Exception:
+        pass
+    return False
+
+def _ncaa_stats_response(kind, top=0):
+    st = _ncaa_stats
+    if st[kind] is None and not st["building"]:
+        _ncaa_load_disk()
+    fresh = st[kind] is not None and _time.time() - st["ts"] < 21600
+    if not fresh and not st["building"]:
+        st["building"] = True; st["progress"] = 0
+        threading.Thread(target=_ncaa_build_stats, daemon=True).start()
+    total = sum(len(r) for r in _NCAA_IDS.values())
+    if st[kind] is None:
+        return {"loading": True, "progress": st["progress"], "total": total, "err": st["err"]}
+    cats = st[kind]
+    if top:
+        cats = [dict(c, rows=c["rows"][:top]) for c in cats]
+    return {"loading": False, "full": st.get("full", False), "cats": cats}
+
+_NCAA_RANK_SLUGS = ["rpi", "ncaa-rpi", "ncaa-d1-baseball-rpi", "ncaa-tournament", "net", "ncaa-net"]
+_ncaa_rank_cache = {"ts": 0.0, "data": None}
+
+def _ncaa_rank_rows(d):
+    out = []
+    for r in (d.get("data") or []) if isinstance(d, dict) else []:
+        if not isinstance(r, dict):
+            continue
+        lk = {str(k).lower(): v for k, v in r.items()}
+        rank = lk.get("rank") or lk.get("current") or lk.get("rk")
+        team = lk.get("school") or lk.get("team") or lk.get("name")
+        try:
+            rank = int(str(rank).strip().rstrip("T"))
+        except Exception:
+            continue
+        if team:
+            out.append({"rank": rank, "team": str(team).strip()})
+    return out
+
+def _ncaa_rank_response():
+    now = _time.time()
+    if _ncaa_rank_cache["data"] is not None and now - _ncaa_rank_cache["ts"] < 3600:
+        return _ncaa_rank_cache["data"]
+    tried = []
+    for slug in _NCAA_RANK_SLUGS:
+        try:
+            ranks, pages = [], 1
+            pg = 1
+            while pg <= min(pages, 8):
+                d = _ncaa_page(f"/rankings/baseball/d1/{slug}", pg, 3600)
+                if d is None:
+                    break
+                pages = int(d.get("pages") or 1) if isinstance(d, dict) else 1
+                ranks.extend(_ncaa_rank_rows(d))
+                pg += 1
+            if ranks:
+                res = {"ok": True, "slug": slug, "name": (d.get("title") if isinstance(d, dict) else None) or "NCAA", "ranks": ranks}
+                _ncaa_rank_cache.update(ts=now, data=res)
+                return res
+            tried.append(slug + ": empty")
+        except Exception as e:
+            tried.append(f"{slug}: {str(e)[:60]}")
+    res = {"ok": False, "tried": tried, "ranks": []}
+    _ncaa_rank_cache.update(ts=now - 3300, data=res)     # retry in ~5 minutes
+    return res
+
+def _sports_oppdiag(lg, tid):
+    """/sports-oppdiag?league=nfl&id=19 -- which ESPN team-statistics source carries an OPPONENT block (for the football
+    TEAM vs OPPONENTS view)? Reports status, size, top-level keys and how often the word 'opponent' appears."""
+    import datetime
+    from concurrent.futures import ThreadPoolExecutor
+    path = _SPORTS_PATHS.get(lg)
+    if not path:
+        return json.dumps({"error": "unknown league"}).encode()
+    sport, league = path.split("/", 1)
+    yr = datetime.date.today().year
+    urls = [f"{_SPORTS_SITE}/{path}/teams/{tid}/statistics",
+            f"{_SPORTS_WEB}/common/v3/sports/{path}/teams/{tid}/statistics",
+            f"{_SPORTS_WEB}/common/v3/sports/{path}/teams/{tid}/statistics?season={yr}&seasontype=2",
+            f"https://sports.core.api.espn.com/v2/sports/{sport}/leagues/{league}/seasons/{yr}/types/2/teams/{tid}/statistics",
+            f"https://sports.core.api.espn.com/v2/sports/{sport}/leagues/{league}/seasons/{yr-1}/types/2/teams/{tid}/statistics",
+            f"https://sports.core.api.espn.com/v2/sports/{sport}/leagues/{league}/seasons/{yr}/types/2/teams/{tid}/opponent-statistics",
+            f"{_SPORTS_WEB}/common/v3/sports/{path}/statistics/byteam?region=us&lang=en&limit=2"]
+    def one(u):
+        try:
+            req = urllib.request.Request(u, headers={"User-Agent": _SPORTS_UAS[1], "Accept": "application/json"})
+            with urllib.request.urlopen(req, context=ssl_ctx, timeout=12) as r:
+                b = r.read(3000000).decode("utf-8", "replace")
+            try:
+                o = json.loads(b); keys = list(o.keys())[:15] if isinstance(o, dict) else type(o).__name__
+            except Exception:
+                keys = "not json"
+            return {"url": u, "status": 200, "bytes": len(b), "top_keys": keys, "opponent_mentions": len(re.findall(r"opponent", b, re.I))}
+        except Exception as e:
+            return {"url": u, "error": str(e)[:120]}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        res = list(ex.map(one, urls))
+    return json.dumps({"results": res}, indent=1).encode("utf-8")
+
+def _sports_cbbdiag():
+    """/sports-cbbdiag -- probes every candidate college-baseball stats source FROM THIS MACHINE and reports
+    HTTP status, size and a short sample, so the right source can be wired in from real evidence."""
+    from concurrent.futures import ThreadPoolExecutor
+    cb = "baseball/college-baseball"
+    cands = [
+        ("espn byathlete", f"{_SPORTS_WEB}/common/v3/sports/{cb}/statistics/byathlete?region=us&lang=en&limit=5"),
+        ("espn byteam", f"{_SPORTS_WEB}/common/v3/sports/{cb}/statistics/byteam?region=us&lang=en&limit=5"),
+        ("espn site team stats (Clemson 228)", f"{_SPORTS_SITE}/{cb}/teams/228/statistics"),
+        ("espn core team stats", f"https://sports.core.api.espn.com/v2/sports/baseball/leagues/college-baseball/seasons/2026/types/2/teams/228/statistics"),
+        ("espn site roster (Clemson)", f"{_SPORTS_SITE}/{cb}/teams/228/roster"),
+        ("ncaa-api root", "https://ncaa-api.henrygd.me/"),
+        ("ncaa-api baseball d1 individual", "https://ncaa-api.henrygd.me/stats/baseball/d1/current/individual/200"),
+        ("ncaa-api baseball d1 team", "https://ncaa-api.henrygd.me/stats/baseball/d1/current/team/210"),
+        ("ncaa-api rankings rpi", "https://ncaa-api.henrygd.me/rankings/baseball/d1/rpi"),
+        ("ncaa-api rankings ncaa-rpi", "https://ncaa-api.henrygd.me/rankings/baseball/d1/ncaa-rpi"),
+        ("ncaa-api rankings index", "https://ncaa-api.henrygd.me/rankings/baseball/d1"),
+        ("baseball-reference register", "https://www.baseball-reference.com/register/college-baseball-stats.shtml"),
+    ]
+    def one(c):
+        name, url = c
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _SPORTS_UAS[1], "Accept": "application/json,text/html,*/*"})
+            with urllib.request.urlopen(req, context=ssl_ctx, timeout=10) as r:
+                b = r.read(400000)
+                return {"source": name, "url": url, "status": r.status, "bytes": len(b), "sample": b[:300].decode("utf-8", "replace")}
+        except Exception as e:
+            return {"source": name, "url": url, "error": str(e)[:160]}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        res = list(ex.map(one, cands))
+    return json.dumps({"results": res}, indent=1).encode("utf-8")
+
+def _sports_oddsdiag(lg, dates, away_nm='', home_nm=''):
+    """/sports-oddsdiag?league=nhl&dates=20261211&awayname=New York Rangers&homename=Detroit Red Wings
+    Runs the real odds lookup and reports, per source, the HTTP status, how many games the feed listed, a few game
+    names, and whether it produced a line — so a miss can be traced to 'blocked' vs 'feed has no such game'."""
+    away_nm = away_nm or 'New York Rangers'
+    home_nm = home_nm or 'Detroit Red Wings'
+    diag = {}
+    res = _sports_odds(lg, '', '', away_nm, home_nm, dates, diag)
+    return json.dumps({'asked': f"{away_nm} @ {home_nm} ({lg}, {dates or 'today'})", 'result': res, 'sources': diag}, indent=2).encode('utf-8')
+
 
 class ProxyHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
@@ -950,6 +2410,8 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
         elif self.path.startswith("/primal-notes"):
             self.handle_primal_notes()
             return
+        elif self.path.startswith("/sports-"):
+            self.handle_sports()
         elif self.path.startswith("/asset-news"):
             self.handle_asset_news()
         elif self.path == "/miners":
@@ -1555,7 +3017,15 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             while not _is_nyse_trading_day(next_day.date()):
                 next_day = next_day + _td(days=1)
             next_midnight_et = _dt(next_day.year, next_day.month, next_day.day, tzinfo=_tz.utc) - et_off
+            # 23/5: previous trading day's 4:00pm close. Candles from there up to today's
+            # 4:00am pre_open are the post-market + OVERNIGHT session that just ended; once
+            # ref_et has rolled to "today" (>=4am) they'd otherwise fall in no window.
+            prev_day = ref_et - _td(days=1)
+            while not _is_nyse_trading_day(prev_day.date()):
+                prev_day = prev_day - _td(days=1)
+            prev_midnight_et = _dt(prev_day.year, prev_day.month, prev_day.day, tzinfo=_tz.utc) - et_off
             return {
+                'prev_close':    (prev_midnight_et + _td(hours=16, minutes=0)).timestamp(),
                 'pre_open':      (midnight_et + _td(hours=4,  minutes=0)).timestamp(),
                 'regular_open':  (midnight_et + _td(hours=9,  minutes=30)).timestamp(),
                 'regular_close': (midnight_et + _td(hours=16, minutes=0)).timestamp(),
@@ -1780,6 +3250,9 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                                 # Walk all candles, recording last valid close per window.
                                 last_ts = 0
                                 last_cl = 0
+                                prev_close_utc = win['prev_close']
+                                carry_price = 0   # last print of the session that ended at today's 4am pre_open
+                                carry_ts    = 0
                                 for ts, cl in zip(timestamps, closes):
                                     if cl is None or cl <= 0:
                                         continue
@@ -1791,6 +3264,9 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                                     elif regular_close_utc <= ts < post_close_utc:
                                         candle_post_price = cl
                                         candle_post_ts    = ts
+                                    elif prev_close_utc <= ts < pre_open_utc:
+                                        carry_price = cl
+                                        carry_ts    = ts
 
                                 # KEY FIX: for ETFs/preferred stocks (VXUS, STRK) Yahoo's
                                 # range=2d response often covers only YESTERDAY — today's
@@ -1805,6 +3281,13 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                                 now_ts = _time.time()
                                 clock_in_pre  = pre_open_utc      <= now_ts < regular_open_utc
                                 clock_in_post = regular_close_utc <= now_ts < post_close_utc
+                                # 23/5: 4:00am-first pre-market print — keep showing last night's
+                                # real last print (night session, or 8pm post) instead of dropping to
+                                # yesterday's regular close. Tagged by the session it was struck in
+                                # (see _ts_in_night_session in the PRE-carry branch).
+                                if candle_post_price == 0 and carry_price and clock_in_pre:
+                                    candle_post_price = carry_price
+                                    candle_post_ts    = carry_ts
                                 # Use regularMarketPrice as pre-market fallback when:
                                 # (a) it has moved away from prev_close, OR
                                 # (b) Yahoo itself reports marketState=PRE — meaning it IS
@@ -1949,9 +3432,15 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             try:
                 url = (f'https://query2.finance.yahoo.com/v10/finance/quoteSummary/{sym}'
                        f'?modules=price&includePrePost=true&corsDomain=finance.yahoo.com')
-                req = urllib.request.Request(url, headers=HDR)
-                with urllib.request.urlopen(req, context=ssl_ctx, timeout=8) as r:
-                    data = _json.loads(r.read())
+                data = None
+                try:
+                    data = _yahoo_crumb_get_json(url, timeout=8)   # authenticated: carries overnight fields
+                except Exception as _cex:
+                    print(f"[quoteSummary] {sym}: crumb request failed ({_cex}); trying plain request")
+                if data is None:
+                    req = urllib.request.Request(url, headers=HDR)
+                    with urllib.request.urlopen(req, context=ssl_ctx, timeout=8) as r:
+                        data = _json.loads(r.read())
                 price = (data.get('quoteSummary', {})
                              .get('result', [{}])[0]
                              .get('price', {}))
@@ -1972,6 +3461,9 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                     'postMarketChangePercent':    _val('postMarketChangePercent'),
                     'marketState':                price.get('marketState', 'UNKNOWN'),
                     'regularMarketTime':          _val('regularMarketTime'),
+                    # 23/5: Yahoo's own "Overnight" quote (Cboe BOATS / Nasdaq overnight session)
+                    'overnightMarketPrice':       _val('overnightMarketPrice'),
+                    'overnightMarketTime':        _val('overnightMarketTime'),
                 }
                 print(f"[quoteSummary] {sym}: state={result['marketState']} "
                       f"pre={result['preMarketPrice']:.4f} post={result['postMarketPrice']:.4f}")
@@ -2047,13 +3539,20 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             fields = (
                 'regularMarketPrice,regularMarketPreviousClose,regularMarketChangePercent,'
                 'preMarketPrice,preMarketChangePercent,'
-                'postMarketPrice,postMarketChangePercent,marketState'
+                'postMarketPrice,postMarketChangePercent,marketState,'
+                'overnightMarketPrice,overnightMarketTime,overnightMarketChangePercent'
             )
             try:
                 url = f'https://query2.finance.yahoo.com/v7/finance/quote?symbols={sym}&fields={fields}'
-                req = urllib.request.Request(url, headers=HDR)
-                with urllib.request.urlopen(req, context=ssl_ctx, timeout=6) as r:
-                    data = _json.loads(r.read())
+                data = None
+                try:
+                    data = _yahoo_crumb_get_json(url, timeout=8)   # authenticated: carries overnight fields
+                except Exception as _cex:
+                    print(f"[v7] {sym}: crumb request failed ({_cex}); trying plain request")
+                if data is None:
+                    req = urllib.request.Request(url, headers=HDR)
+                    with urllib.request.urlopen(req, context=ssl_ctx, timeout=6) as r:
+                        data = _json.loads(r.read())
                 result = data.get('quoteResponse', {}).get('result', [])
                 if result:
                     q = result[0]
@@ -2065,6 +3564,8 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                         'preMarketChangePercent':     q.get('preMarketChangePercent') or 0,
                         'postMarketPrice':            q.get('postMarketPrice') or 0,
                         'postMarketChangePercent':    q.get('postMarketChangePercent') or 0,
+                        'overnightMarketPrice':       q.get('overnightMarketPrice') or 0,
+                        'overnightMarketTime':        q.get('overnightMarketTime') or 0,
                         'marketState':                q.get('marketState', 'UNKNOWN'),
                     }
             except Exception:
@@ -2114,6 +3615,11 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                 # make sure we don't leave a stale/zero *Time value claiming it's
                 # from v8's candle extraction. Best honest estimate is this
                 # source's own regularMarketTime.
+                # 23/5 overnight price (+ its real timestamp) from whichever source carries it
+                for field in ('overnightMarketPrice', 'overnightMarketTime'):
+                    if not base.get(field) and src.get(field):
+                        base[field] = src[field]
+                        print(f"[fetch_base] {symbol}: filled {field}={src[field]} from {src_label}")
                 if base.get('preMarketPrice') and not base.get('preMarketTime') and src.get('regularMarketTime'):
                     base['preMarketTime'] = src['regularMarketTime']
                 if base.get('postMarketPrice') and not base.get('postMarketTime') and src.get('regularMarketTime'):
@@ -2263,6 +3769,32 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
         clock_pre     = is_trading_day and (240 <= hm < 570)
         # NYSE post-market: trading days only, 16:00–20:00 ET
         clock_post    = is_trading_day and (960 <= hm < 1200)
+        # 23/5 OVERNIGHT session (9:00pm-4:00am ET, Sun-Thu nights) — see _session_clock.
+        # The 8:00-9:00pm pause is intentionally NOT its own state: it stays POST.
+        clock_night   = _session_clock(now_et)['night']
+        # 23/5 OVERNIGHT PRICE: Yahoo's frozen postMarketPrice sits at the ~8pm print all night,
+        # but its quote data carries a separate overnightMarketPrice/Time (the "Overnight" line on
+        # finance.yahoo.com). Use it whenever it is a genuine overnight-session print that is newer
+        # than the post-market one; everything downstream (NIGHT carry, PRE-carry, %s, asOf) then
+        # works off the live overnight price with no further changes.
+        _ov_price = base.get('overnightMarketPrice') or 0
+        _ov_time  = base.get('overnightMarketTime') or 0
+        # Yahoo's JSON APIs return null for the overnight price (see _yahoo_overnight_from_page), so during
+        # the night session read it from the quote page. Plain stock/ETF tickers only, and only if the API gave nothing usable.
+        if (clock_night and not (_ov_price > 0 and _ov_time and _ov_time > (post_time or 0))
+                and re.fullmatch(r'[A-Za-z0-9.\-]{1,10}', symbol or '')
+                and not symbol.upper().endswith('-USD') and not is_continuous):
+            _pg = _yahoo_overnight_from_page(symbol)
+            if _pg:
+                _ov_price, _ov_time = _pg['price'], _pg['time']
+        if _ov_price > 0 and _ov_time and _ov_time > (post_time or 0) and _ts_in_night_session(_ov_time, et_offset):
+            print(f"[OVERNIGHT] {symbol}: using Yahoo overnight price {_ov_price:.4f} (ts={_ov_time}) over post-market {post_price:.4f} (ts={post_time})")
+            post_price = _ov_price
+            post_time  = _ov_time
+            if re.fullmatch(r'[A-Za-z0-9.\-]{1,10}', symbol or '') and not is_continuous:
+                _onh_record(symbol, _ov_time, _ov_price)   # feeds the overnight sparkline (see _onh_merge_into_chart)
+            post_pct = ((post_price - base_prev) / base_prev * 100) if base_prev else 0
+            post_pct_vs_close = ((post_price - base_price) / base_price * 100) if base_price else 0
         et_time_str = now_et.strftime('%a %H:%M')
         print(f'[futures-price] wall-clock ET: {et_time_str} regular={clock_regular} pre={clock_pre} post={clock_post} trading_day={is_trading_day}, Yahoo says market_state={market_state}')
 
@@ -2277,7 +3809,7 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
         # a non-trading day, but the Yahoo state alone could still slip through
         # via the `or` just below. Block it explicitly, holidays included.
         clock_non_trading = not is_trading_day
-        if (market_state == 'REGULAR' or clock_regular) and not clock_post and not clock_pre and not clock_non_trading and base_price > 0:
+        if (market_state == 'REGULAR' or clock_regular) and not clock_post and not clock_pre and not clock_night and not clock_non_trading and base_price > 0:
             print(f'[REGULAR] {symbol}: {base_price:.2f} ({base_pct:+.2f}%) clock={clock_regular} yahoo={market_state}')
             send_result({'symbol': symbol, 'price': base_price, 'pct': base_pct,
                          'prev': base_prev, 'marketState': 'REGULAR',
@@ -2286,7 +3818,7 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         # ── POST-MARKET (4:00–8:00 PM ET weekdays) ───────────────────────────────
-        if market_state in ('POST', 'POSTPOST') or clock_post:
+        if (market_state in ('POST', 'POSTPOST') and not clock_night) or clock_post:
             if fut_price > 0 and futures_sym:
                 _send_futures('POST')
                 return
@@ -2334,7 +3866,7 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                 return
 
         # ── PRE-MARKET (4:00–9:30 AM ET weekdays) ────────────────────────────────
-        if market_state == 'PRE' or clock_pre:
+        if (market_state == 'PRE' and not clock_night) or clock_pre:
             if fut_price > 0 and futures_sym:
                 _send_futures('PRE')
                 return
@@ -2367,11 +3899,14 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                 ext_pct = post_pct_vs_close or _pct(post_price, base_price) or post_pct
                 import time as _t
                 real_asof = post_time or _t.time()
+                # 23/5: the carried print is usually a NIGHT-session print now (e.g. 3:50am),
+                # so tag it by the session it was actually struck in; POST otherwise.
+                _carry_state = 'NIGHT' if _ts_in_night_session(post_time, et_offset) else 'POST'
                 print(f"[PRE-carry] {symbol}: past 4am, no real pre-market print yet — "
-                      f"keeping post-market close {post_price:.2f} tagged POST (real ts={post_time})")
+                      f"keeping last extended close {post_price:.2f} tagged {_carry_state} (real ts={post_time})")
                 send_result({'symbol': symbol, 'price': post_price, 'pct': post_pct,
                              'extPct': ext_pct, 'extPrice': post_price,
-                             'prev': base_prev, 'marketState': 'POST',
+                             'prev': base_prev, 'marketState': _carry_state,
                              'isFutures': False, 'futuresSym': futures_sym,
                              'hasExtendedData': True, 'asOf': real_asof})
                 return
@@ -2433,7 +3968,7 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             real_asof = post_time or _t.time()
             send_result({'symbol': symbol, 'price': post_price, 'pct': post_pct,
                          'extPct': ext_pct, 'extPrice': post_price,
-                         'prev': base_prev, 'marketState': 'POST',
+                         'prev': base_prev, 'marketState': 'NIGHT' if clock_night else 'POST',
                          'isFutures': False, 'futuresSym': futures_sym,
                          'hasExtendedData': True, 'asOf': real_asof})
             return
@@ -2451,7 +3986,7 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             # even in the abstract they'd violate the same rule: nothing here is
             # live, so the badge should always read POST, never a raw Yahoo
             # state or a wall-clock guess implying a live update is imminent.
-            stale_state = 'POST'
+            stale_state = 'NIGHT' if clock_night else 'POST'  # 23/5: wall-clock night session wins; pause/weekend stay POST
             print(f"[STALE] {symbol}: no live data, showing last close {base_price:.2f} as {stale_state}")
             send_result({'symbol': symbol, 'price': base_price, 'pct': base_pct,
                          'prev': base_prev, 'marketState': stale_state,
@@ -2525,6 +4060,28 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
         out['clock_reg']  = windows['regular_open']  <= now_ts < windows['regular_close']
         out['clock_post'] = windows['regular_close'] <= now_ts < windows['post_close']
 
+        # 23/5: raw look at Yahoo's overnight fields on the v7 quote endpoint
+        _v7url = (f'https://query2.finance.yahoo.com/v7/finance/quote?symbols={sym}'
+                  f'&fields=marketState,postMarketPrice,overnightMarketPrice,overnightMarketTime,overnightMarketChangePercent')
+        try:
+            _v7, _v7err = _yahoo_crumb_get_json(_v7url), None   # with cookie+crumb
+        except Exception as _e7:
+            _v7, _v7err = fetch(_v7url)                         # plain, for comparison
+            if _v7err:
+                _v7err = f'crumb request failed ({_e7}); plain request: {_v7err}'
+        if _v7err:
+            out['endpoints']['v7_quote_overnight'] = {'error': _v7err}
+        else:
+            _q = ((_v7 or {}).get('quoteResponse', {}).get('result') or [{}])[0]
+            out['endpoints']['v7_quote_overnight'] = {k: _q.get(k) for k in (
+                'marketState', 'postMarketPrice', 'overnightMarketPrice', 'overnightMarketTime', 'overnightMarketChangePercent')}
+        with _onh_lock:
+            _pts = sorted(_onh.get(sym.upper(), {}).values())
+        out['recorded_overnight_points'] = {'count': len(_pts), 'first': _pts[0] if _pts else None, 'last': _pts[-1] if _pts else None, 'file': _ONH_FILE}
+        try:
+            out['endpoints']['overnight_from_page'] = _yahoo_overnight_from_page(sym, force=True) or 'nothing found on page'
+        except Exception as _ep:
+            out['endpoints']['overnight_from_page'] = {'error': str(_ep)}
         for label, url in [
             ('v8_1m_2d_ipp', f'https://query2.finance.yahoo.com/v8/finance/chart/{sym}?interval=1m&range=2d&includePrePost=true'),
             ('v8_2m_1d_ipp', f'https://query2.finance.yahoo.com/v8/finance/chart/{sym}?interval=2m&range=1d&includePrePost=true'),
@@ -2544,6 +4101,8 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                     'regularMarketPrice': rv('regularMarketPrice'),
                     'preMarketPrice': rv('preMarketPrice'),
                     'postMarketPrice': rv('postMarketPrice'),
+                    'overnightMarketPrice': rv('overnightMarketPrice'),
+                    'overnightMarketTime': rv('overnightMarketTime'),
                     'regularMarketPreviousClose': rv('regularMarketPreviousClose'),
                 }
             else:
@@ -2685,6 +4244,13 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             except Exception as ex:
                 print(f"[handle_yahoo] {symbol}: daily cross-check failed: {ex}")  # Best effort — return original data
 
+            if include_pre_post:
+                try:
+                    _n_onh = _onh_merge_into_chart(data, symbol, interval)
+                    if _n_onh:
+                        print(f"[overnight-history] {symbol}: merged {_n_onh} recorded overnight point(s) into the {interval}/{range_} chart")
+                except Exception as _eonh:
+                    print(f"[overnight-history] {symbol}: merge skipped: {_eonh}")
             out = _json.dumps(data).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -3412,6 +4978,46 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
         except (LookupError, UnicodeDecodeError):
             return raw.decode('utf-8', errors='replace')
 
+    def _espn_story_html(self, url):
+        """ESPN story pages return an empty HTTP 202 to non-browser clients, so the reader could never
+        load them. ESPN's content API serves the same story as JSON (headline, byline, story HTML); wrap
+        it in a minimal page so the normal Readability path renders it. Returns None if not an ESPN
+        story or the API has nothing, so the caller falls back to the normal fetch."""
+        try:
+            host = (urlparse(url).netloc or '').lower()
+            if not (host == 'espn.com' or host.endswith('.espn.com') or host.endswith('.espn.go.com')):
+                return None
+            m = re.search(r'(?:/id/|[?&]id=)([0-9]{5,12})', url)
+            if not m:
+                return None
+            sid = m.group(1)
+            for api in (f"https://content.core.api.espn.com/v1/sports/news/{sid}",
+                        f"https://now.core.api.espn.com/v1/sports/news/{sid}"):
+                try:
+                    body, _stale = _sports_fetch('story', api, 3600,
+                                                 lambda o: isinstance(o, dict) and bool(o.get('headlines')))
+                    h = json.loads(body.decode('utf-8', 'replace'))['headlines'][0]
+                except Exception:
+                    continue
+                story = h.get('story') or ''
+                if not story.strip():
+                    continue
+                # ESPN embeds placeholders like <photo1></photo1>, <video2>, <inline1>, <alsosee> — drop them
+                story = re.sub(r'</?(?:photo|video|inline|alsosee|pullquote)[0-9]*\s*/?>', '', story, flags=re.I)
+                esc_ = lambda t: (str(t or '').replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;'))
+                img = ''
+                for im in (h.get('images') or []):
+                    if im.get('url') and str(im['url']).startswith('https://'):
+                        img = f'<figure><img src="{esc_(im["url"])}" alt=""><figcaption>{esc_(im.get("caption"))}</figcaption></figure>'
+                        break
+                by = f'<p class="byline">{esc_(h.get("byline"))}</p>' if h.get('byline') else ''
+                return (f'<!doctype html><html><head><meta charset="utf-8"><title>{esc_(h.get("headline"))}</title>'
+                        f'<meta name="author" content="{esc_(h.get("byline"))}"></head><body><article>'
+                        f'<h1>{esc_(h.get("headline"))}</h1>{by}{img}{story}</article></body></html>')
+        except Exception as e:
+            print(f"[reader] ESPN story API failed for {url}: {e}", flush=True)
+        return None
+
     def handle_reader(self):
         """Fetch article HTML for Readability. HTTPS-first, cookie jar, gzip,
         redirect following. For paywalled sites, tries Google AMP cache first,
@@ -3471,6 +5077,11 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             except Exception:
                 return None, None
 
+        espn_html = self._espn_story_html(url)
+        if espn_html:
+            self.json_response({"html": espn_html, "url": url})
+            return
+
         try:
             is_paywall = any(d in url for d in PAYWALL_DOMAINS)
             current = url
@@ -3494,7 +5105,8 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                         continue
                     break
 
-                if resp.status in (401, 403):
+                if resp.status in (401, 403, 202):
+                    # 202 = an empty "Accepted" bot-challenge page (ESPN does this) — same as blocked.
                     # Tell client it's blocked — client will show RSS description fallback
                     self.json_response({"blocked": True, "html": "", "url": current})
                     return
@@ -5364,6 +6976,226 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps({'items': items, 'sym': sym}).encode())
 
+    # ── ESPN sports endpoints (module-level helpers: _SPORTS_* / _sports_fetch above) ──
+
+    def _sports_send(self, body, stale=False):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        if stale:
+            self.send_header("X-Sports-Stale", "1")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _sports_error(self, kind, lg, e):
+        print(f"[sports] {kind} ({lg}) failed with no cache: {e}", flush=True)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(json.dumps({"_error": str(e), "_kind": kind, "_league": lg}).encode())
+
+    def _sports_diag(self):
+        """/sports-diag — open this in a browser tab to see which ESPN hosts this machine can reach."""
+        res = {}
+        for name, url in (('site.api.espn.com', 'https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard'),
+                          ('site.web.api.espn.com', 'https://site.web.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard')):
+            t0 = _time.time()
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": _SPORTS_UAS[1], "Accept": "application/json"})
+                data, _ct = _fetch_with_deadline(req, ssl_ctx, 8, 10)
+                obj = json.loads(data.decode('utf-8', 'replace'))
+                res[name] = {"ok": 'events' in obj, "bytes": len(data), "events": len(obj.get('events', [])),
+                             "seconds": round(_time.time() - t0, 2)}
+            except Exception as e:
+                res[name] = {"ok": False, "error": str(e), "seconds": round(_time.time() - t0, 2)}
+        res["recently_failed_hosts"] = sorted(_sports_bad_hosts)
+        self._sports_send(json.dumps(res, indent=2).encode())
+
+    def handle_sports(self):
+        """Single dispatcher for every /sports-* route.
+        /sports-scoreboard?league=&dates=YYYYMMDD     /sports-teams?league=
+        /sports-team?league=&id=                      /sports-schedule?league=&id=[&season=]
+        /sports-roster?league=&id=                    /sports-teamstats?league=&id=
+        /sports-standings?league=                     /sports-rankings?league=
+        /sports-summary?league=&event=                /sports-news?league=[&id=teamId]"""
+        parsed = urlparse(self.path)
+        route = parsed.path[len('/sports-'):]
+        params = parse_qs(parsed.query)
+        g = lambda k: (params.get(k, [''])[0] or '').strip()
+        if route == 'diag':
+            self._sports_diag()
+            return
+        if route == 'ncaarank':
+            self._sports_send(json.dumps(_ncaa_rank_response()).encode('utf-8'))
+            return
+        if route == 'cbbstats':
+            _k = 'team' if g('kind') == 'team' else 'individual'
+            self._sports_send(json.dumps(_ncaa_stats_response(_k, 25 if g('top') else 0)).encode('utf-8'))
+            return
+        if route == 'oppdiag':
+            _lg = (g('league') or 'nfl').lower()
+            if not _SPORTS_ID_RE.match(g('id') or '0'):
+                self.send_error(400, "bad id"); return
+            self._sports_send(_sports_oppdiag(_lg, g('id') or '19'))
+            return
+        if route == 'cbbdiag':
+            self._sports_send(_sports_cbbdiag())
+            return
+        if route == 'oddsdiag':
+            _lg = (g('league') or 'nhl').lower()
+            _cl = lambda v: re.sub(r"[^A-Za-z0-9 .&'-]", '', v or '')[:60]
+            self._sports_send(_sports_oddsdiag(_lg, g('dates') if _SPORTS_DATES_RE.match(g('dates') or 'x') else '', _cl(g('awayname')), _cl(g('homename'))))
+            return
+        if route == 'odds':
+            _lg = g('league').lower()
+            _d = g('dates') if _SPORTS_DATES_RE.match(g('dates') or 'x') else ''
+            _clean = lambda v: re.sub(r"[^A-Za-z0-9 .&'-]", '', v or '')[:60]
+            self._sports_send(json.dumps(_sports_odds(_lg, _clean(g('away')), _clean(g('home')), _clean(g('awayname')), _clean(g('homename')), _d)).encode('utf-8'))
+            return
+        if route == 'statsdiag':
+            _lg = (g('league') or 'nhl').lower()
+            if _lg not in _SPORTS_PATHS or not re.match(r"^[A-Za-z0-9.&'-]{1,12}$", g('abbr') or 'x') or not _SPORTS_ID_RE.match(g('id') or '0'):
+                self.send_error(400, "bad params"); return
+            self._sports_send(_sports_statsdiag(_lg, g('id'), g('abbr') or 'nyr'))
+            return
+        lg = g('league').lower()
+        path = _SPORTS_PATHS.get(lg)
+        if not path:
+            self.send_error(400, "unknown league (use nhl, nfl, mlb, nba, ncaaf, ncaab, ncaabaseball)")
+            return
+        tid, eid = (g('id') or g('team')), g('event')
+        if tid and not _SPORTS_ID_RE.match(tid):
+            self.send_error(400, "bad id")
+            return
+        if eid and not _SPORTS_ID_RE.match(eid):
+            self.send_error(400, "bad event")
+            return
+        try:
+            if route == 'scoreboard':
+                dates = g('dates')
+                if dates and not _SPORTS_DATES_RE.match(dates):
+                    self.send_error(400, "bad dates")
+                    return
+                q = ['limit=400']
+                if lg in _SPORTS_GROUPS:
+                    q.append('groups=' + _SPORTS_GROUPS[lg])
+                if dates:
+                    q.append('dates=' + dates)
+                base = f"{_SPORTS_SITE}/{path}/scoreboard"
+                urls = [base + '?' + '&'.join(q)]
+                if lg in _SPORTS_GROUPS:     # fall back to the bare scoreboard
+                    urls.append(base + ('?dates=' + dates if dates else ''))
+                body, stale = _sports_fetch('scoreboard', urls, _SPORTS_TTL['scoreboard'],
+                                            lambda o: isinstance(o, dict) and 'events' in o)
+            elif route == 'teams':
+                base = f"{_SPORTS_SITE}/{path}/teams"
+                urls = []
+                if lg in _SPORTS_GROUPS:
+                    urls.append(base + '?limit=1000&groups=' + _SPORTS_GROUPS[lg])
+                urls.append(base + '?limit=1000')
+                urls.append(f"{_SPORTS_WEB}/site/v2/sports/{path}/teams?limit=1000")   # alternate ESPN host
+                body, stale = _sports_fetch('teams', urls, _SPORTS_TTL['teams'],
+                                            lambda o: isinstance(o, dict) and 'sports' in o)
+            elif route == 'team':
+                if not tid:
+                    self.send_error(400, "id required"); return
+                body, stale = _sports_fetch('team', f"{_SPORTS_SITE}/{path}/teams/{tid}", _SPORTS_TTL['team'],
+                                            lambda o: isinstance(o, dict) and 'team' in o)
+            elif route == 'schedule':
+                if not tid:
+                    self.send_error(400, "id required"); return
+                url = f"{_SPORTS_SITE}/{path}/teams/{tid}/schedule"
+                season, stype = g('season'), g('seasontype')
+                qs = []
+                if season and re.match(r'^[0-9]{4}$', season):
+                    qs.append('season=' + season)
+                if stype and re.match(r'^[1-4]$', stype):     # 2 = regular season, 3 = postseason (bowls / playoffs)
+                    qs.append('seasontype=' + stype)
+                if qs:
+                    url += '?' + '&'.join(qs)
+                body, stale = _sports_fetch('schedule', url, _SPORTS_TTL['schedule'],
+                                            lambda o: isinstance(o, dict) and 'events' in o)
+            elif route == 'roster':
+                if not tid:
+                    self.send_error(400, "id required"); return
+                body, stale = _sports_fetch('roster', f"{_SPORTS_SITE}/{path}/teams/{tid}/roster", _SPORTS_TTL['roster'],
+                                            lambda o: isinstance(o, dict) and 'athletes' in o)
+            elif route == 'teamstats':
+                if not tid:
+                    self.send_error(400, "id required"); return
+                urls = [f"{_SPORTS_SITE}/{path}/teams/{tid}/statistics",
+                        f"{_SPORTS_WEB}/common/v3/sports/{path}/teams/{tid}/statistics"]
+                body, stale = _sports_fetch('teamstats', urls, _SPORTS_TTL['teamstats'],
+                                            lambda o: _sports_find_key(o, 'categories'))
+            elif route in ('playerstats', 'teamstatsall'):
+                cat = g('category').lower()
+                if cat and not re.match(r'^[a-z]{1,24}$', cat):
+                    self.send_error(400, "bad category"); return
+                kind = 'byathlete' if route == 'playerstats' else 'byteam'
+                q = 'region=us&lang=en&contentorigin=espn&isqualified=false&page=1&limit=' + ('300' if tid else '100')
+                if tid and route == 'playerstats':
+                    q += '&team=' + tid
+                if cat:
+                    q += '&category=' + cat
+                if lg in _SPORTS_GROUPS and route == 'teamstatsall':
+                    q += '&groups=' + _SPORTS_GROUPS[lg]
+                urls = [f"{_SPORTS_WEB}/common/v3/sports/{path}/statistics/{kind}?{q}"]
+                want = 'athletes' if route == 'playerstats' else 'teams'
+                abbr, tname = g('abbr'), g('name')
+                if abbr and not re.match(r"^[A-Za-z0-9 .&'-]{1,40}$", abbr):
+                    abbr = ''
+                if tname and not re.match(r"^[A-Za-z0-9 .&'()-]{1,60}$", tname):
+                    tname = ''
+                if route == 'playerstats' and not tid and g('scope') == 'all':
+                    # league leaders need EVERY player (one 100-row page of ESPN's default order misses most leaders)
+                    body, stale = _sports_team_players(path, '', '', '', cat, keep_all=True)
+                elif tid and route == 'playerstats':
+                    # ESPN ignores team= on this endpoint -> page through everything and keep only this team
+                    body, stale = _sports_team_players(path, tid, abbr, tname, cat)
+                else:
+                    body, stale = _sports_fetch(route, urls, _SPORTS_TTL['teamstats'],
+                                                lambda o: isinstance(o, dict) and isinstance(o.get(want), list))
+            elif route == 'standings':
+                # ESPN's "site/v2" standings is a stub (just a link) for most leagues; the real
+                # tables live under /apis/v2. level=3 expands conference -> division.
+                urls = [f"{_SPORTS_V2}/{path}/standings?level=3",
+                        f"{_SPORTS_V2}/{path}/standings",
+                        f"{_SPORTS_SITE}/{path}/standings"]
+                body, stale = _sports_fetch('standings', urls, _SPORTS_TTL['standings'],
+                                            lambda o: isinstance(o, dict) and bool(o.get('children')))
+            elif route == 'rankings':
+                body, stale = _sports_fetch('rankings', f"{_SPORTS_SITE}/{path}/rankings", _SPORTS_TTL['rankings'],
+                                            lambda o: isinstance(o, dict) and 'rankings' in o)
+            elif route == 'summary':
+                if not eid:
+                    self.send_error(400, "event required"); return
+                body, stale = _sports_fetch('summary', f"{_SPORTS_SITE}/{path}/summary?event={eid}", _SPORTS_TTL['summary'],
+                                            lambda o: isinstance(o, dict) and ('header' in o or 'boxscore' in o))
+                body = _sports_summary_with_odds(body, path, eid)
+            elif route == 'statspage':
+                if not tid:
+                    self.send_error(400, "id required"); return
+                abbr = g('abbr')
+                if not re.match(r"^[A-Za-z0-9.&'-]{1,12}$", abbr or ''):
+                    self.send_error(400, "abbr required"); return
+                view = g('view').lower()
+                body, stale = _sports_statspage(lg, tid, abbr, view)
+            elif route == 'news':
+                url = f"{_SPORTS_SITE}/{path}/news?limit=50"
+                if tid:
+                    url += '&team=' + tid
+                body, stale = _sports_fetch('news', url, _SPORTS_TTL['news'],
+                                            lambda o: isinstance(o, dict) and 'articles' in o)
+            else:
+                self.send_error(404, "unknown sports route")
+                return
+            self._sports_send(body, stale)
+        except Exception as e:
+            self._sports_error(route, lg, e)
+
     def handle_primal_stats(self):
         """
         Fetch follower/following counts using Primal's WebSocket cache API.
@@ -6005,5 +7837,6 @@ if __name__ == "__main__":
     print(f"  Radar basemap: CARTO ({_carto_status})")
     print(f"  Press Ctrl+C to stop")
     print(f"")
+    threading.Thread(target=_mempool_mini_warm_loop, daemon=True).start()
     with ThreadingHTTPServer(("127.0.0.1", PORT), ProxyHandler) as httpd:
         httpd.serve_forever()
