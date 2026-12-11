@@ -12,23 +12,11 @@ A personal dashboard for tracking markets, news, your portfolio, weather, and Bi
 - Bitcoin miner monitoring for devices on your local network
 - Live mempool mini view in the header: the projected next block plus the most recently mined blocks, with fee rates, transaction counts, and mining pools
 - Weather by ZIP code or coordinates, including a live NOAA radar with basemap
-- Sports: follow your favorite teams across the NHL, NFL, MLB, NBA, college football, college basketball, and college baseball (see [Sports](#sports) below)
+- Sports: follow favorite teams across the NHL, NFL, MLB, NBA, and college football, basketball, and baseball, with live game chips in the header and game, team, and league views for scores, box scores, schedules, rosters, standings, stats, news, and betting lines
 - Built-in Nostr client with adjustable panes
 - Nostr geohash location chat — join a public chat room for your area (block, neighborhood, city, province, or region), compatible with the [bitchat](https://github.com/permissionlesstech/bitchat) app; bookmark channels, set a nickname, or search by place name
 - Private Nostr direct messages (NIP-17), with separate Contacts and Requests inboxes
 - Nostr Wallet Connect to zap posts, pay invoices or any lightning address
-
-## Sports
-
-Follow your favorite teams without leaving the dashboard. Pick teams in **Settings → Sports** (or the 🏆 **Teams** button in the header) for any of: NHL, NFL, MLB, NBA, NCAA Football, NCAA Men's Basketball, and NCAA Baseball. Reorder your favorites at any time.
-
-- **Game chips in the top bar** — each favorite team shows its last, live, or next game with scores, and the bar scrolls when you follow many teams. Which game a chip shows switches automatically: the last result stays up shortly after a final, then moves on to the next matchup.
-- **Game window** — click a chip for a preview (records, conference/division standing, rankings, venue, TV, betting line, related news), a live view that auto-refreshes while the game is on, or a recap with the line score, scoring summary, team stats, and full player box score.
-- **Team window** — click a team name for Home, News, Schedule, Roster, Standings, and Stats tabs, with team logos throughout.
-- **League window** — click the matchup separator on a chip for league-wide Home, News, Schedule by date, Standings (including Wild Card views for NHL, NFL, and MLB), Rankings for college sports, and Player/Team Statistics with ESPN-style Stat Leaders.
-- **Betting lines** — shown on game previews when a line is available, pulled from public sources.
-
-Sports data comes from ESPN's public endpoints through the local proxy, so no account or API key is needed. Availability and detail vary by league and season, and not every stat or line is available for every game.
 
 ## Requirements
 
