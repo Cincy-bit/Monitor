@@ -1,3 +1,6 @@
+<!-- v2.12.8 — 2026-12-16 — SPORTS GAME WINDOW STUCK ON OLD SCORE: opening a live game, closing it, and reopening it later showed the score/clock from the FIRST time it was opened (e.g. window 0-3 @ 8:49 while the ticker said 2-3 @ 6:54). ROOT CAUSES (all in the game window, proxy.py is fine — its summary cache is only 20s): (1) openSportsGame always starts with _spGameLive=false and the first paint then called spGet with a 240s (4 min) cache window, so a reopen painted the cached snapshot from the previous visit instead of fetching; (2) the 30s live-refresh timer was only armed at the very END of spPaintGame, so any error/slow step during that first paint (or a paint abandoned mid-way) left a live game with no timer at all = frozen until closed; (3) Escape and click-outside close the window through closeM() directly, not closeSportsGame(), so the game state/timer were never reset on those paths. FIXED: (1) opening a game deletes its cached summary and only a FINISHED game may be served from cache (4 min); live/upcoming games always re-fetch (12s window, proxy still shields ESPN with its 20s cache); (2) the refresh timer is armed right when the game is known to be live, before any further await/rendering; (3) new spGameCleanup() is called by closeSportsGame AND by closeM('sports-game-modal'), so X, Escape and click-outside all behave the same. Nothing else changed; proxy.py untouched. -->
+<!-- v2.12.7 — 2026-12-16 — LOAD FIX: "18 of 30 quotes failed" / slow or blank tickers, portfolio chart and news. ROOT CAUSE (from devtools: dozens of NS_BINDING_ABORTED, 0 ms, 0 B): the browser allows only ~6 simultaneous connections to 127.0.0.1:8082, and refreshAll() fired every symbol's quote + sparkline request at once (plus the 60s portfolio chart fired one 2-day chart per holding at once). fetchT's abort timer starts when fetch() is CALLED, so requests still waiting in the browser's queue timed out and were cancelled before they were ever sent. Worse, a cycle slower than 15s was overlapped by the next one, doubling the load each tick. FIXED: (1) new pxFetch() request pool (max 5 at once: 4 quote lane + 2 portfolio-chart lane, always leaving a connection free for news/sports/miners/chart modal) whose timeout starts when the request really begins; (2) refreshAll and the portfolio-chart tick never overlap themselves; (3) refreshAll paints after 10s even if one symbol is still loading instead of waiting for the slowest; (4) quote timeouts widened (futures-price 10s->20s, sparkline 10s->15s) since queue time no longer counts. Pairs with proxy.py v2.12.7 (response cache + single-flight on /futures-price and /yahoo, bounded v7 wait, quiet disconnects, dead NYT Washington feed removed). Nothing removed — every request, refresh rate and display is unchanged. -->
+<!-- v2.12.6 — 2026-12-11 — Clemson now uses the orange paw logo in every sport (football/baseball feeds were serving ESPN's white /500-dark/ variant). Also applied to saved favorites and the team window header. -->
 <!-- v2.12.5 — 2026-12-10 — (1) College baseball rank: a media poll if ESPN lists one, else D1Baseball (NCAA RPI no longer used). (2) Total rows now cover per-game tables (weighted by GP) and recompute FG%/3P%/FT%/AVG/OBP/SLG/ERA/WHIP/SV% from totals. (3) College baseball team window: Batting/Pitching/Fielding tabs with Team Leaders + merged player tables from the NCAA lists. (4) football opponent diagnostics. -->
 <!-- v2.12.4 — 2026-12-10 — College baseball: official NCAA rank replaces D1Baseball on scoreboards/chips (D1Baseball stays in the Rankings tab); league + team stats from the NCAA feed. -->
 <!-- v2.12.3 — 2026-12-10 — (1) Standings/table logos now vertically centered with team names (all sports). (2) Mempool: proxy pre-warms + serves last-good instantly while refreshing; client retries after 1.5s. (3) League window buttons renamed Player Statistics / Team Statistics. (4) Pinned Total row on team player tables (counting stats only). (5) Football team stats: opponent column when the feed has one. (6) proxy: /sports-cbbdiag probes college baseball sources. -->
@@ -1812,6 +1815,45 @@ async function fetchT(url, timeoutMs=8000) {
 }
 
 // ═══════════════════════════════════════════════════════
+//  PROXY REQUEST LIMITER (v2.12.7)
+// ═══════════════════════════════════════════════════════
+// Browsers allow only ~6 simultaneous connections to one host (here 127.0.0.1:8082), and proxy.py
+// answers each request on its own connection. refreshAll() used to fire EVERY symbol's quote +
+// sparkline request at once (and loadPortChart every holding's 2-day chart at once), so ~50 requests
+// piled up behind those 6 slots. fetchT's abort timer starts the moment fetch() is CALLED, not when
+// the request actually gets a connection, so requests still waiting in the browser's queue timed out
+// and were cancelled before they were ever sent (devtools: NS_BINDING_ABORTED, 0 ms, 0 B) — that is
+// the "18 of 30 quotes failed" warning, and it also starved news/sports/miners of connections.
+// pxFetch() runs these bulk fan-outs through a small pool instead, and starts the timeout only when
+// the request really begins. 'hi' = live quotes/sparklines (max 4 at once); 'lo' = portfolio chart
+// history (max 2); never more than 5 in total, so one connection is always left for everything else
+// (news, sports, miners, chart modal). 'lo' always keeps a lane, so it can't be starved by quotes.
+const PX_MAXC = 5, PX_HI = 4, PX_LO = 2;
+const _pxQ = {hi:[], lo:[]}; let _pxRun = 0, _pxRunHi = 0, _pxRunLo = 0;
+function _pxPump() {
+  while (_pxRun < PX_MAXC) {
+    let lane = null;
+    if (_pxQ.hi.length && _pxRunHi < PX_HI) lane = 'hi';
+    else if (_pxQ.lo.length && _pxRunLo < PX_LO) lane = 'lo';
+    if (!lane) return;
+    const start = _pxQ[lane].shift();
+    _pxRun++; if (lane === 'hi') _pxRunHi++; else _pxRunLo++;
+    start(lane);
+  }
+}
+function pxFetch(url, timeoutMs=8000, lane='hi') {
+  return new Promise((resolve, reject) => {
+    _pxQ[lane === 'lo' ? 'lo' : 'hi'].push(l => {
+      fetchT(url, timeoutMs).then(resolve, reject).finally(() => {
+        _pxRun--; if (l === 'hi') _pxRunHi--; else _pxRunLo--;
+        _pxPump();
+      });
+    });
+    _pxPump();
+  });
+}
+
+// ═══════════════════════════════════════════════════════
 //  MARKET DATA
 // ═══════════════════════════════════════════════════════
 // Symbols that have index futures for after-hours — only pure indices, not ETFs
@@ -2063,7 +2105,7 @@ async function fetchQ(sym) {
     // - Index symbols: auto-switches to futures overnight/weekends (FUT tag shown)
     // - Stocks/ETFs: returns pre/post market prices during extended hours
     try {
-      const r = await fetchT(`${PROXY}/futures-price?symbol=${encodeURIComponent(sym)}`, 10000);
+      const r = await pxFetch(`${PROXY}/futures-price?symbol=${encodeURIComponent(sym)}`, 20000);
       if (r.ok) {
         const d = await r.json();
         if (d && typeof d.price === 'number' && d.price > 0) {
@@ -2133,7 +2175,7 @@ async function fetchQ(sym) {
             }
 
             const interval = (sparkSym.endsWith('=F') || sparkSym.startsWith('^')) ? '5m' : '1m';
-            const sr = await fetchT(`${PROXY}/yahoo?symbol=${encodeURIComponent(sparkSym)}&interval=${interval}&range=${sparkRange}${ipp}`, 10000);
+            const sr = await pxFetch(`${PROXY}/yahoo?symbol=${encodeURIComponent(sparkSym)}&interval=${interval}&range=${sparkRange}${ipp}`, 15000);
             if (sr.ok) {
               const sd = await sr.json();
               const sq = sd?.chart?.result?.[0]?.indicators?.quote?.[0];
@@ -2145,7 +2187,7 @@ async function fetchQ(sym) {
                 // try a 5d daily chart as last resort so the sparkline is never completely empty.
                 if (spark.length < 10) {
                   try {
-                    const fr = await fetchT(`${PROXY}/yahoo?symbol=${encodeURIComponent(sparkSym)}&interval=1d&range=5d`, 8000);
+                    const fr = await pxFetch(`${PROXY}/yahoo?symbol=${encodeURIComponent(sparkSym)}&interval=1d&range=5d`, 8000);
                     if (fr.ok) {
                       const fd = await fr.json();
                       const fq = fd?.chart?.result?.[0]?.indicators?.quote?.[0];
@@ -2217,7 +2259,7 @@ async function fetchQ(sym) {
     // PRE/POST data rather than overwriting it with a stale regular-session price.
     try {
       const interval = (sym.endsWith("=F") || sym.startsWith("^")) ? "5m" : "1m";
-      const r = await fetchT(`${PROXY}/yahoo?symbol=${encodeURIComponent(sym)}&interval=${interval}&range=1d`, 15000);
+      const r = await pxFetch(`${PROXY}/yahoo?symbol=${encodeURIComponent(sym)}&interval=${interval}&range=1d`, 15000);
       if (!r.ok) return null;
       const d = await r.json();
       const meta = d?.chart?.result?.[0]?.meta;
@@ -2273,10 +2315,19 @@ async function refreshAll() {
   ])];
   // Fetch all symbols concurrently; batch renders — only render once after all fetches complete
   let _qFailed = 0;
-  await Promise.allSettled(syms.map(async s => {
+  const _allQ = Promise.allSettled(syms.map(async s => {
     const q = await fetchQ(s);
     if (q) { PC[s] = q; } else { _qFailed++; }
   }));
+  // v2.12.7: this used to wait for the SLOWEST symbol before painting ANY of them, so a single stuck
+  // quote froze the whole ticker/watchlist. If the cycle runs long, paint what has arrived so far at
+  // 10s, then do the normal full repaint (and failure count) once everything has settled.
+  let _softT;
+  await Promise.race([_allQ, new Promise(res => { _softT = setTimeout(res, 10000); })]);
+  clearTimeout(_softT);
+  renderTicker();
+  renderWL();
+  await _allQ;
   renderTicker();
   renderWL();
   // BUG FIX: this used to be missing, so the Portfolio holdings panel only
@@ -7385,7 +7436,7 @@ async function loadPortChart(tf) {
         // real candle was Friday afternoon, or crypto queried mid-weekend — has enough history
         // to fully cover that rolling 24h window with margin, on any day of the week.
         const chartRange = (tf === '1d') ? '2d' : r;
-        const res = await fetchT(`${PROXY}/yahoo?symbol=${encodeURIComponent(h.sym)}&interval=${i}&range=${chartRange}${ipp}`, 15000);
+        const res = await pxFetch(`${PROXY}/yahoo?symbol=${encodeURIComponent(h.sym)}&interval=${i}&range=${chartRange}${ipp}`, 20000, 'lo');
         const d = await res.json();
         const rt = d?.chart?.result?.[0];
         if (!rt) return null;
@@ -16453,6 +16504,9 @@ function openM(id){
 }
 function closeM(id){
   document.getElementById(id).classList.remove('vis');
+  // v2.12.8: Escape and click-outside close windows through closeM, never closeSportsGame, so the live game's
+  // state (_spGame / refresh timer) used to survive the close. Clean up here so every way of closing is equal.
+  if (id === 'sports-game-modal') { try{ spGameCleanup(); }catch(e){} }
   { const i=_mStack.indexOf(id); if(i>=0) _mStack.splice(i,1); _mRestack(); }
   // BUG FIX: closing the Portfolio modal (✕, Escape, or click-outside) while an
   // inline holding edit row was open used to leave _editingHoldingSafeId stuck
@@ -16979,7 +17033,7 @@ function startRefreshWorker(){
         case 'weather':  if(wxZip) refreshWeatherCycle(); break;
         case 'portchart':
           if(portfolio.length>0)
-            loadPortChart('1d').then(()=>{ renderWL(); renderTicker(); }).catch(()=>{});
+            _portChartTick();
           break;
       }
     };
@@ -16990,6 +17044,17 @@ function startRefreshWorker(){
     return null;
   }
 }
+// v2.12.7: one portfolio-chart refresh at a time (it requests every holding's 2-day chart); a tick that
+// lands while the previous one is still loading is skipped. 3-minute safety valve if one ever hangs.
+let _portChartTickAt=0;
+function _portChartTick(){
+  if(_portChartTickAt && Date.now()-_portChartTickAt < 180000) return Promise.resolve();
+  _portChartTickAt=Date.now();
+  return loadPortChart('1d')
+    .then(()=>{ renderWL(); renderTicker(); })
+    .catch(()=>{})
+    .finally(()=>{ _portChartTickAt=0; });
+}
 function startFallbackIntervals(){
   setInterval(refreshAll, 15000);
   setInterval(loadNews, 300000);
@@ -16999,7 +17064,7 @@ function startFallbackIntervals(){
   setInterval(pollMinersFile, 30000);
   setInterval(()=>{
     if(portfolio.length>0)
-      loadPortChart('1d').then(()=>{ renderWL(); renderTicker(); }).catch(()=>{});
+      _portChartTick();
   }, 60000);
   // weather refresh handled by startRefreshWorker / startFallbackIntervals
 }
@@ -17045,9 +17110,21 @@ document.addEventListener('visibilitychange',()=>{
 
 // Patch refreshAll to track last refresh time
 const _origRefreshAll=refreshAll;
-refreshAll=async function(){
+// v2.12.7: never run two price cycles at once. refreshAll fires on a 15s timer (plus tab-visible and
+// init triggers); when a cycle took longer than 15s the next one used to start ON TOP of it, doubling
+// the load on the proxy/Yahoo every tick until everything timed out. A call that arrives while a cycle
+// is still running now just joins it (stuck-cycle safety valve: after 90s a new one may start).
+let _refreshAllP=null, _refreshAllStart=0;
+refreshAll=function(){
+  if(_refreshAllP && Date.now()-_refreshAllStart < 90000) return _refreshAllP;
   _lastRefresh=Date.now();
-  return _origRefreshAll();
+  _refreshAllStart=Date.now();
+  const p=_origRefreshAll();   // async fn: starts synchronously, exactly as before
+  _refreshAllP=p;
+  const done=()=>{ if(_refreshAllP===p) _refreshAllP=null; };
+  // re-throw so a failing cycle still surfaces as an uncaught error in the console, exactly as before
+  p.then(done,e=>{ done(); throw e; });
+  return p;
 };
 
 async function init(){
@@ -17467,6 +17544,8 @@ function spLogoOf(t){
   if(!u && t) u = t.logo || '';
   u = u ? String(u).replace(/&amp;/g,'&') : '';
   // ESPN ships a dark-background version of every pro logo under /500-dark/ (navy logos like the Capitals vanish otherwise)
+  // v2.12.6: Clemson (ESPN college team 228) always uses the orange paw — ESPN's /500-dark/ variant (used by the football/baseball feeds) is a white paw
+  u = u.replace(/(\/i\/teamlogos\/ncaa[^\/]*\/)500[^\/]*\/228\.png/i, '$1500/228.png');
   return u.replace(/(\/i\/teamlogos\/(?:nhl|nfl|nba|mlb|wnba)\/)500\//i, '$1500-dark/');
 }
 function spComp(e){ return e && e.competitions && e.competitions[0]; }
@@ -17900,7 +17979,7 @@ let _spTeam = null, _spTmTab = 'home', _spTmTok = 0;
 function openSportsTeam(t){
   _spTeam = {league:t.league, id:String(t.id), name:t.name||'', abbr:t.abbr||'', logo:t.logo||''};
   const lg = document.getElementById('sp-tm-logo');
-  if(_spTeam.logo){ lg.src = _spTeam.logo; lg.style.visibility = 'visible'; } else { lg.removeAttribute('src'); lg.style.visibility = 'hidden'; }
+  if(_spTeam.logo){ lg.src = spLogoOf({logo:_spTeam.logo}); lg.style.visibility = 'visible'; } else { lg.removeAttribute('src'); lg.style.visibility = 'hidden'; }
   document.getElementById('sp-tm-title').textContent = _spTeam.name;
   document.getElementById('sp-tm-sub').textContent = (SPORTS_LEAGUES[_spTeam.league]||{}).label || '';
   openM('sports-team-modal');
@@ -19002,15 +19081,21 @@ async function spLoadLeagueDate(){
 
 // ── GAME window: preview (upcoming) / LIVE / recap (final) ──
 let _spGame = null, _spGameTimer = null, _spGameLive = false;
-function closeSportsGame(){
+function spGameCleanup(){
   if(_spGameTimer){ clearInterval(_spGameTimer); _spGameTimer = null; }
   _spGameLive = false; _spGame = null;
+}
+function closeSportsGame(){
+  spGameCleanup();
   closeM('sports-game-modal');
 }
 function openSportsGame(lg, eid, redirect){
   if(_spGameTimer){ clearInterval(_spGameTimer); _spGameTimer = null; }
   _spGame = {league:lg, id:String(eid)};
   _spGameLive = false;
+  // v2.12.8: drop the cached summary so a reopened game never paints the snapshot from the last time it was opened
+  // (first paint used to accept anything up to 4 minutes old, so a live game came back frozen at its old score/clock).
+  try{ delete spCache[`/sports-summary?league=${lg}&event=${String(eid)}`]; }catch(e){}
   document.getElementById('sp-gm-title').textContent = 'Game';
   document.getElementById('sp-gm-sub').textContent = (SPORTS_LEAGUES[lg]||{}).label || '';
   document.getElementById('sp-gm-body').innerHTML = '<div class="nv-loading"><div class="spin" style="margin:0 auto 8px;"></div>Loading…</div>';
@@ -19147,7 +19232,10 @@ async function spPaintGame(first){
   if(!_spGame) return;
   const {league:lg, id} = _spGame, body = document.getElementById('sp-gm-body');
   let sum;
-  try{ sum = await spGet(`/sports-summary?league=${lg}&event=${id}`, _spGameLive ? 12000 : 240000); }
+  const sumUrl = `/sports-summary?league=${lg}&event=${id}`;
+  let doneCached = false;
+  try{ const ce = spCache[sumUrl], cc = ce && ce.d && ce.d.header && ce.d.header.competitions && ce.d.header.competitions[0]; doneCached = !!(cc && cc.status && cc.status.type && cc.status.type.completed); }catch(e){}
+  try{ sum = await spGet(sumUrl, doneCached ? 240000 : 12000); }
   catch(e){ if(first && _spGame && _spGame.id===id) body.innerHTML = '<div class="sp-none">Game details unavailable.</div>'; return; }
   if(!_spGame || _spGame.id!==id || !document.getElementById('sports-game-modal').classList.contains('vis')) return;
   const comp = sum.header && sum.header.competitions && sum.header.competitions[0];
@@ -19157,6 +19245,14 @@ async function spPaintGame(first){
   const status = comp.status || (sum.header && sum.header.status) || {}, stype = status.type || {};
   const state = stype.state || 'pre', done = !!stype.completed;
   _spGameLive = state==='in' && !done;
+  // v2.12.8: arm/disarm the 30s refresh HERE, before any further await or rendering, so an error or slow step later
+  // in this paint can no longer leave a live game window with no timer (frozen forever).
+  if(_spGameLive){
+    if(!_spGameTimer) _spGameTimer = setInterval(()=>{
+      if(_spGame && document.getElementById('sports-game-modal').classList.contains('vis')) spPaintGame(false);
+      else { clearInterval(_spGameTimer); _spGameTimer = null; }
+    }, 30000);
+  } else if(_spGameTimer){ clearInterval(_spGameTimer); _spGameTimer = null; }
   if(SP_COLLEGE[lg]) await spRankData(lg);
   const oldScroll = body.scrollTop;
   const ka = spRefTeam(lg, away.team), kh = spRefTeam(lg, home.team);
@@ -19231,12 +19327,6 @@ async function spPaintGame(first){
   if(!_spGame || _spGame.id!==id) return;
   body.innerHTML = h;
   if(!first) body.scrollTop = oldScroll;
-  if(_spGameLive){
-    if(!_spGameTimer) _spGameTimer = setInterval(()=>{
-      if(_spGame && document.getElementById('sports-game-modal').classList.contains('vis')) spPaintGame(false);
-      else { clearInterval(_spGameTimer); _spGameTimer = null; }
-    }, 30000);
-  } else if(_spGameTimer){ clearInterval(_spGameTimer); _spGameTimer = null; }
 }
 </script>
 </body>

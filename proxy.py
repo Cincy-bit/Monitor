@@ -2354,9 +2354,115 @@ def _sports_oddsdiag(lg, dates, away_nm='', home_nm=''):
     return json.dumps({'asked': f"{away_nm} @ {home_nm} ({lg}, {dates or 'today'})", 'result': res, 'sources': diag}, indent=2).encode('utf-8')
 
 
+# ---------------------------------------------------------------------------
+# Short-lived response cache + single-flight for the two hottest endpoints
+# (/futures-price and /yahoo). The dashboard polls every symbol every 15s, and when a
+# poll cycle runs long the NEXT one starts on top of it -- so the proxy was computing the
+# SAME symbol several times at once (each one 3-4 upstream Yahoo calls, plus a ~1MB quote-page
+# scrape), which is what drove Yahoo to throttle and every request to slow down. Now identical
+# requests that arrive while one is being computed WAIT for it and share the result, and a
+# good result is reused for _RESP_TTL seconds (well under the 15s poll, so data is never a
+# full poll stale). Only good responses are cached -- errors/empty results are never replayed.
+# ---------------------------------------------------------------------------
+_RESP_TTL = 8
+_RESP_CACHE_MAX = 160
+_resp_cache = {}            # path -> (stored_at, raw_http_response_bytes)
+_resp_cache_lock = threading.Lock()
+_resp_flight = {}           # path -> threading.Lock (one computation per path at a time)
+
+
+def _resp_cache_get(key, ttl=_RESP_TTL):
+    with _resp_cache_lock:
+        hit = _resp_cache.get(key)
+    if hit and _time.time() - hit[0] < ttl:
+        return hit[1]
+    return None
+
+
+def _resp_cache_set(key, raw):
+    now = _time.time()
+    with _resp_cache_lock:
+        _resp_cache[key] = (now, raw)
+        if len(_resp_cache) > _RESP_CACHE_MAX:
+            for k, v in sorted(_resp_cache.items(), key=lambda kv: kv[1][0])[:_RESP_CACHE_MAX // 2]:
+                _resp_cache.pop(k, None)
+
+
+def _resp_body(raw):
+    i = raw.find(b'\r\n\r\n')
+    return raw[i + 4:] if i >= 0 else b''
+
+
+def _resp_ok(raw):
+    return raw[:5] == b'HTTP/' and raw[8:12] == b' 200'
+
+
+def _valid_futures_price(raw):
+    """Cache only a real 200 JSON quote with a positive price."""
+    try:
+        if not _resp_ok(raw):
+            return False
+        d = json.loads(_resp_body(raw))
+        return isinstance(d, dict) and isinstance(d.get('price'), (int, float)) and d['price'] > 0
+    except Exception:
+        return False
+
+
+def _valid_yahoo_chart(raw):
+    """Cache only a real 200 chart response that actually has a result."""
+    try:
+        if not _resp_ok(raw):
+            return False
+        d = json.loads(_resp_body(raw))
+        res = d.get('chart', {}).get('result')
+        return isinstance(res, list) and len(res) > 0 and bool(res[0])
+    except Exception:
+        return False
+
+
 class ProxyHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=SERVE_DIR, **kwargs)
+
+    def handle_one_request(self):
+        # A browser that gives up on a slow request (timeout, refresh, tab change) closes its socket;
+        # our reply then hits a dead pipe. That is normal and harmless, but it used to print a
+        # ~30-line traceback per occurrence (twice for /yahoo, whose error path tried to send a 502
+        # down the same dead socket) and buried the real errors in the terminal.
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
+    def _serve_cached(self, handler, validate, ttl=_RESP_TTL):
+        """Run `handler` (which writes a normal HTTP response to self.wfile) at most once per
+        identical path at a time, and reuse a good result for `ttl` seconds."""
+        key = self.path
+        raw = _resp_cache_get(key, ttl)
+        if raw is None:
+            with _resp_cache_lock:
+                flight = _resp_flight.setdefault(key, threading.Lock())
+                if len(_resp_flight) > 500:
+                    for k in [k for k, l in _resp_flight.items() if not l.locked() and k != key]:
+                        _resp_flight.pop(k, None)
+            got = flight.acquire(timeout=25)
+            try:
+                raw = _resp_cache_get(key, ttl) if got else None   # the leader may have just filled it
+                if raw is None:
+                    real_wfile, buf = self.wfile, io.BytesIO()
+                    self.wfile = buf
+                    try:
+                        handler()
+                    finally:
+                        self.wfile = real_wfile
+                    raw = buf.getvalue()
+                    if raw and validate(raw):
+                        _resp_cache_set(key, raw)
+            finally:
+                if got:
+                    flight.release()
+        if raw:
+            self.wfile.write(raw)
 
     def do_GET(self):
         # Serve the dashboard directly at / and /monitor (explicit text/html — bypasses OS mime db)
@@ -2373,9 +2479,9 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
         elif self.path.startswith("/proxy?"):
             self.handle_query_proxy()
         elif self.path.startswith("/yahoo?"):
-            self.handle_yahoo()
+            self._serve_cached(self.handle_yahoo, _valid_yahoo_chart)
         elif self.path.startswith("/futures-price?"):
-            self.handle_futures_price()
+            self._serve_cached(self.handle_futures_price, _valid_futures_price)
         elif self.path.startswith("/debug-price?"):
             self.handle_debug_price()
         elif self.path.startswith("/quote?"):
@@ -3586,9 +3692,17 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
             import threading as _thr
             t_v8 = _thr.Thread(target=lambda: v8_result.update(fetch_v8_chart(symbol, include_pre_post=True) or {}))
             t_qs = _thr.Thread(target=lambda: qs_result.update(fetch_quoteSummary(symbol) or {}))
-            t_v7 = _thr.Thread(target=lambda: v7_result.update(fetch_v7_quote(symbol) or {}))
+            # v7 is a last-resort source that can take 8s+6s on its own (crumb attempt then a
+            # plain retry). It used to be joined with no deadline, so one slow v7 call held the
+            # WHOLE quote hostage past the browser's timeout. It now writes to its own box, is a
+            # daemon thread, and is only waited on for 7s; if it hasn't finished we simply carry
+            # on without it (v8 + quoteSummary already cover every field it would fill in).
+            v7_box = {}
+            t_v7 = _thr.Thread(daemon=True, target=lambda: v7_box.update(fetch_v7_quote(symbol) or {}))
             t_v8.start(); t_qs.start(); t_v7.start()
-            t_v8.join(); t_qs.join(); t_v7.join()
+            t_v8.join(); t_qs.join(); t_v7.join(7)
+            if not t_v7.is_alive():
+                v7_result = dict(v7_box)
 
             # Start with v8 as the base (has reg price + candle-derived pre/post)
             base = v8_result.copy() if v8_result else {}
@@ -4310,7 +4424,6 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                 ("https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000113", "us"),
                 ("https://thehill.com/feed/", "us"),
                 ("https://rss.politico.com/politics-news.xml", "us"),
-                ("https://rss.nytimes.com/services/xml/rss/nyt/Washington.xml", "us"),
             ],
             # ── WORLD NEWS ──────────────────────────────────────────────────────
             # BBC general world/rss.xml removed — it publishes US stories too.
